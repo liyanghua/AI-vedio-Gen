@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 2,
+  "disclosure": "AI 商业场景图片生成未成功，成片采用 Remotion 原生信息图回退，不依赖外部图片资产。",
+  "imagePolicy": {
+    "requiredForRender": false,
+    "fallback": "pure-infographic",
+    "reason": "信息图能够确定性表达经营关系，并避免未审查的生成图像进入正式成片。",
+    "approval": {
+      "status": "approved",
+      "approvedAt": "2026-07-16",
+      "spec": "docs/superpowers/specs/2026-07-16-brand-operations-whitepaper-video-design.md",
+      "basis": "设计规格明确允许 AI 图片缺失时采用纯信息图背景回退；用户已批准信息图主导方向。"
+    }
+  },
+  "attempts": [
+    {
+      "provider": "OpenRouter image endpoint",
+      "model": "openai/gpt-5.4-image-2",
+      "result": "HTTP 404",
+      "assetIds": ["S01", "S03", "S07", "S08"],
+      "retainedOutput": false
+    },
+    {
+      "provider": "attached image generation capability",
+      "model": "OpenAI image generation capability attached to the task",
+      "result": "HTTP 403",
+      "assetIds": ["S01", "S03", "S07", "S08"],
+      "retainedOutput": false
+    }
+  ],
+  "images": []
+}

@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "file": "ambient-bed.mp3",
+  "source": "ffmpeg lavfi procedural ambient bed",
+  "license": "Project-generated original procedural audio; no external recording used.",
+  "noiseSeed": 20260716,
+  "narrationIntegratedLufs": -23.62,
+  "targetNarrationDeltaDb": 20,
+  "targetIntegratedLufs": -43.62,
+  "measuredIntegratedLufs": -44.15,
+  "measuredNarrationDeltaDb": 20.53,
+  "defaultMusicVolume": 1,
+  "s09DuckDb": -5,
+  "compositionDurationSeconds": 263.867,
+  "tailSeconds": 2,
+  "loopRequired": false,
+  "durationSeconds": 265.867,
+  "sha256": "255f71e8d42f9fee3c6e1565d7c63b33eec8b3cde2533716a9498af2734f790c"
+}
