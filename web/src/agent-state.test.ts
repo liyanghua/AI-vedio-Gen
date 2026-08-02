@@ -36,11 +36,11 @@ describe("Agent protocol state", () => {
       piConfigured: true,
       model: "new",
       protocolVersion: 3,
-      contractVersion: "2026-07-23.image-regeneration-v1",
+      contractVersion: "2026-07-23.reference-image-workbench-v1",
       buildVersion: "test-build",
       serverInstanceId: "server",
       startedAt: "now",
-      capabilities: ["design-tuning", "design-tuning-tools-v2", "image-regeneration-v1"],
+      capabilities: ["design-tuning", "design-tuning-tools-v2", "image-regeneration-v1", "reference-image-workbench-v1"],
     }).protocolVersion).toBe(3);
   });
 

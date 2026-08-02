@@ -10,7 +10,7 @@ const progressFor = (frame: number, startFrame: number, endFrame: number) => int
 export const AnchorTrackStyles = ({program}: {program: BeatProgram}) => {
   const localFrame = useCurrentFrame();
   const {width, height} = useVideoConfig();
-  const frame = localFrame + program.startFrame;
+  const frame = localFrame + (program.visualStartFrame ?? program.startFrame);
   const css = useMemo(() => {
     const states = new Map<string, {opacity: number; x: number; y: number; scale: number; rotation: number; emphasis: number}>();
     for (const track of program.tracks.anchor) {
@@ -31,7 +31,7 @@ export const AnchorTrackStyles = ({program}: {program: BeatProgram}) => {
 
 export const CameraTrackFrame = ({program, children}: {program: BeatProgram; children: React.ReactNode}) => {
   const localFrame = useCurrentFrame();
-  const frame = localFrame + program.startFrame;
+  const frame = localFrame + (program.visualStartFrame ?? program.startFrame);
   const active = program.tracks.camera.find((track) => frame >= track.startFrame && frame <= track.endFrame) ?? program.tracks.camera.at(-1);
   const progress = active ? progressFor(frame, active.startFrame, active.endFrame) : 0;
   const scale = active ? active.scaleFrom + (active.scaleTo - active.scaleFrom) * progress : 1;
@@ -42,7 +42,7 @@ export const CameraTrackFrame = ({program, children}: {program: BeatProgram; chi
 
 export const MotionTrackOverlay = ({program}: {program: BeatProgram}) => {
   const localFrame = useCurrentFrame();
-  const frame = localFrame + program.startFrame;
+  const frame = localFrame + (program.visualStartFrame ?? program.startFrame);
   return <AbsoluteFill style={{pointerEvents: 'none', zIndex: 70}}>
     {program.tracks.overlay.map((track) => {
       const progress = progressFor(frame, track.startFrame, track.endFrame);

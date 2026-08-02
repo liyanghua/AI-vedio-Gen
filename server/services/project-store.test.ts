@@ -7,6 +7,7 @@ import { cleanupRoots, makeBundle, makeBundleV2, makeProject, makeRoot } from ".
 import { ProjectStore } from "./project-store";
 import { createDefaultDirectorSpec } from "../../src/ResearchVideo/director";
 import {createDirectorSpecV2} from "../../src/ResearchVideo/director-v2";
+import {createSequenceContinuityPlan} from "../../src/ResearchVideo/continuity";
 import {recommendRecipes} from "../../src/ResearchVideo/recipes/selection";
 
 afterEach(cleanupRoots);
@@ -27,6 +28,179 @@ describe("ProjectStore", () => {
     await expect(store.loadRecipeRecommendations("demo-project")).resolves.toEqual(recommendations);
     await expect(readFile(path.join(directory, "motion-program.json"), "utf8").then(JSON.parse)).resolves.toMatchObject({schemaVersion: 2, inputs: {planningHash}});
     await expect(readFile(path.join(directory, "directed-timeline.json"))).rejects.toMatchObject({code: "ENOENT"});
+  });
+
+  it("atomically saves a hash-bound continuity plan, recompiles props, and invalidates stale previews", async () => {
+    const root = await makeRoot();
+    const directory = await makeProject(root);
+    const store = new ProjectStore({root});
+    const planning = makeBundleV2();
+    planning.beats.forEach((beat, index) => { beat.visualData = index % 2 === 0 ? {kind: "cards", cards: [{title:"A",body:"a"},{title:"B",body:"b"}]} : {kind:"process",steps:[{title:"A",description:"a"},{title:"B",description:"b"}]}; });
+    await store.savePlanning("demo-project", planning, null);
+    const assets = {schemaVersion: 1, projectId: "demo-project", assets: [], disclosure: []};
+    await writeFile(path.join(directory, "assets.json"), JSON.stringify(assets));
+    const planningHash = hashPlanningBundle(planning);
+    const director = createDirectorSpecV2(planning, planningHash);
+    await store.saveDirector("demo-project", director, planningHash);
+    const hashes = {planningHash, directorHash: hashPlanningBundle(director), assetsHash: hashPlanningBundle(assets)};
+    const plan = createSequenceContinuityPlan(planning, director, hashes);
+    const statePath = path.join(directory, "state.json");
+    const state = JSON.parse(await readFile(statePath, "utf8"));
+    state.status = "awaiting_preview_approval";
+    await writeFile(statePath, JSON.stringify(state));
+    await writeFile(path.join(directory, "preview-review.json"), "{}");
+
+    await store.saveContinuityPlan("demo-project", plan, hashes);
+
+    await expect(store.loadContinuityPlan("demo-project")).resolves.toEqual(plan);
+    await expect(readFile(path.join(directory, "motion-program.json"), "utf8").then(JSON.parse)).resolves.toMatchObject({inputs: {continuityHash: hashPlanningBundle(plan)}});
+    await expect(readFile(path.join(directory, "render-props.json"), "utf8").then(JSON.parse)).resolves.toMatchObject({continuityPlan: plan, motionProgram: {inputs: {continuityHash: hashPlanningBundle(plan)}}});
+    await expect(readFile(path.join(directory, "outputs/preview.mp4"))).rejects.toMatchObject({code: "ENOENT"});
+    await expect(readFile(path.join(directory, "preview-review.json"))).rejects.toMatchObject({code: "ENOENT"});
+    await expect(store.get("demo-project")).resolves.toMatchObject({summary: {status: "assets_ready"}});
+  });
+
+  it("removes continuity derived from stale planning or director hashes", async () => {
+    const root = await makeRoot();
+    const directory = await makeProject(root);
+    const store = new ProjectStore({root});
+    const planning = makeBundleV2();
+    planning.beats.forEach((beat, index) => { beat.visualData = index % 2 === 0 ? {kind: "cards", cards: [{title:"A",body:"a"},{title:"B",body:"b"}]} : {kind:"process",steps:[{title:"A",description:"a"},{title:"B",description:"b"}]}; });
+    await store.savePlanning("demo-project", planning, null);
+    const assets = {schemaVersion: 1, projectId: "demo-project", assets: [], disclosure: []};
+    await writeFile(path.join(directory, "assets.json"), JSON.stringify(assets));
+    const planningHash = hashPlanningBundle(planning);
+    const director = createDirectorSpecV2(planning, planningHash);
+    await store.saveDirector("demo-project", director, planningHash);
+    const hashes = {planningHash, directorHash: hashPlanningBundle(director), assetsHash: hashPlanningBundle(assets)};
+    await store.saveContinuityPlan("demo-project", createSequenceContinuityPlan(planning, director, hashes), hashes);
+
+    const changed = structuredClone(planning);
+    changed.beats[0]!.message = "更新后的结论";
+    await store.savePlanning("demo-project", changed, planningHash);
+
+    await expect(store.loadContinuityPlan("demo-project")).resolves.toBeNull();
+    await expect(readFile(path.join(directory, "continuity-plan.json"))).rejects.toMatchObject({code: "ENOENT"});
+  });
+
+  it("rolls back continuity artifacts and preview state when the atomic state replacement fails", async () => {
+    const root = await makeRoot();
+    const directory = await makeProject(root);
+    const store = new ProjectStore({root, beforeContinuityCommit: (name: string) => { if (name === "state.json") throw new Error("injected state replacement failure"); }});
+    const planning = makeBundleV2();
+    planning.beats.forEach((beat, index) => { beat.visualData = index % 2 === 0 ? {kind: "cards", cards: [{title:"A",body:"a"},{title:"B",body:"b"}]} : {kind:"process",steps:[{title:"A",description:"a"},{title:"B",description:"b"}]}; });
+    await store.savePlanning("demo-project", planning, null);
+    const assets = {schemaVersion: 1, projectId: "demo-project", assets: [], disclosure: []};
+    await writeFile(path.join(directory, "assets.json"), JSON.stringify(assets));
+    const planningHash = hashPlanningBundle(planning);
+    const director = createDirectorSpecV2(planning, planningHash);
+    await store.saveDirector("demo-project", director, planningHash);
+    const hashes = {planningHash, directorHash: hashPlanningBundle(director), assetsHash: hashPlanningBundle(assets)};
+    const originalPlan = createSequenceContinuityPlan(planning, director, hashes);
+    await store.saveContinuityPlan("demo-project", originalPlan, hashes);
+    const statePath = path.join(directory, "state.json");
+    const previewState = {...JSON.parse(await readFile(statePath, "utf8")), status: "awaiting_preview_approval", stages: {preview_ready: {inputHash: "old-preview"}}};
+    await writeFile(statePath, JSON.stringify(previewState));
+    await writeFile(path.join(directory, "outputs/preview.mp4"), "old-preview");
+    const before = await Promise.all(["continuity-plan.json", "motion-program.json", "render-props.json", "state.json"].map((name) => readFile(path.join(directory, name), "utf8")));
+    const changedPlan = structuredClone(originalPlan);
+    changedPlan.imageStyle.texture = "paper-grain";
+
+    await expect(store.saveContinuityPlan("demo-project", changedPlan, hashes)).rejects.toThrow(/injected state replacement failure/i);
+
+    await expect(Promise.all(["continuity-plan.json", "motion-program.json", "render-props.json", "state.json"].map((name) => readFile(path.join(directory, name), "utf8")))).resolves.toEqual(before);
+    await expect(readFile(path.join(directory, "outputs/preview.mp4"), "utf8")).resolves.toBe("old-preview");
+  });
+
+  it("restores every invalidated output when an invalidation rename fails", async () => {
+    const root = await makeRoot();
+    const directory = await makeProject(root);
+    const store = new ProjectStore({root, beforeContinuityCommit: (name: string) => { if (name === "outputs/qc.md") throw new Error("injected invalidation rename failure"); }});
+    const planning = makeBundleV2();
+    planning.beats.forEach((beat, index) => { beat.visualData = index % 2 === 0 ? {kind: "cards", cards: [{title:"A",body:"a"},{title:"B",body:"b"}]} : {kind:"process",steps:[{title:"A",description:"a"},{title:"B",description:"b"}]}; });
+    await store.savePlanning("demo-project", planning, null);
+    const assets = {schemaVersion: 1, projectId: "demo-project", assets: [], disclosure: []};
+    await writeFile(path.join(directory, "assets.json"), JSON.stringify(assets));
+    const planningHash = hashPlanningBundle(planning);
+    const director = createDirectorSpecV2(planning, planningHash);
+    await store.saveDirector("demo-project", director, planningHash);
+    const hashes = {planningHash, directorHash: hashPlanningBundle(director), assetsHash: hashPlanningBundle(assets)};
+    const originalPlan = createSequenceContinuityPlan(planning, director, hashes);
+    await store.saveContinuityPlan("demo-project", originalPlan, hashes);
+    const statePath = path.join(directory, "state.json");
+    await writeFile(statePath, JSON.stringify({...JSON.parse(await readFile(statePath, "utf8")), status: "awaiting_preview_approval", stages: {preview_ready: {inputHash: "old-preview"}}}));
+    const invalidated = [
+      "outputs/preview.mp4", "outputs/final-1080p.mp4", "outputs/contact-sheet.jpg", "outputs/qc.md",
+      "outputs/render-ledger.json", "preview-review.json", "quality-report.json",
+    ];
+    await Promise.all(invalidated.map((name, index) => writeFile(path.join(directory, name), `old-${index}`)));
+    const protectedFiles = ["continuity-plan.json", "motion-program.json", "render-props.json", "state.json", ...invalidated];
+    const before = await Promise.all(protectedFiles.map((name) => readFile(path.join(directory, name), "utf8")));
+    const changedPlan = structuredClone(originalPlan);
+    changedPlan.imageStyle.texture = "paper-grain";
+
+    await expect(store.saveContinuityPlan("demo-project", changedPlan, hashes)).rejects.toThrow(/injected invalidation rename failure/i);
+
+    await expect(Promise.all(protectedFiles.map((name) => readFile(path.join(directory, name), "utf8")))).resolves.toEqual(before);
+  });
+
+  it.each([
+    ["stale continuity plan invalidation", "after-invalidation", "continuity-plan.json"],
+    ["QC output invalidation", "after-invalidation", "outputs/qc.md"],
+    ["state replacement", "before-commit", "state.json"],
+  ])("rolls back saveDirector after injected %s failure", async (_label, phase, failureName) => {
+    const root = await makeRoot();
+    const directory = await makeProject(root);
+    const options = phase === "after-invalidation"
+      ? {root, afterDirectorInvalidation: (name: string) => { if (name === failureName) throw new Error(`injected director ${failureName} failure`); }}
+      : {root, beforeDirectorCommit: (name: string) => { if (name === failureName) throw new Error(`injected director ${failureName} failure`); }};
+    const store = new ProjectStore(options);
+    const planning = makeBundleV2();
+    planning.beats.forEach((beat, index) => { beat.visualData = index % 2 === 0 ? {kind: "cards", cards: [{title:"A",body:"a"},{title:"B",body:"b"}]} : {kind:"process",steps:[{title:"A",description:"a"},{title:"B",description:"b"}]}; });
+    await store.savePlanning("demo-project", planning, null);
+    const assets = {schemaVersion: 1, projectId: "demo-project", assets: [], disclosure: []};
+    await writeFile(path.join(directory, "assets.json"), JSON.stringify(assets));
+    const planningHash = hashPlanningBundle(planning);
+    const director = createDirectorSpecV2(planning, planningHash);
+    await store.saveDirector("demo-project", director, planningHash);
+    const hashes = {planningHash, directorHash: hashPlanningBundle(director), assetsHash: hashPlanningBundle(assets)};
+    await store.saveContinuityPlan("demo-project", createSequenceContinuityPlan(planning, director, hashes), hashes);
+    const statePath = path.join(directory, "state.json");
+    await writeFile(statePath, JSON.stringify({...JSON.parse(await readFile(statePath, "utf8")), status: "awaiting_preview_approval", stages: {preview_ready: {inputHash: "old-preview"}}}));
+    const invalidated = ["outputs/preview.mp4", "outputs/final-1080p.mp4", "outputs/contact-sheet.jpg", "outputs/qc.md", "outputs/render-ledger.json", "quality-report.json", "preview-review.json"];
+    await Promise.all(invalidated.map((name, index) => writeFile(path.join(directory, name), `old-${index}`)));
+    const protectedFiles = ["director.json", "continuity-plan.json", "motion-program.json", "render-props.json", "state.json", ...invalidated];
+    const before = await Promise.all(protectedFiles.map((name) => readFile(path.join(directory, name), "utf8")));
+    const changedDirector = structuredClone(director);
+    changedDirector.styleProfile.signalColor = director.styleProfile.signalColor === "green" ? "blue" : "green";
+
+    await expect(store.saveDirector("demo-project", changedDirector, planningHash)).rejects.toThrow(new RegExp(`injected director ${failureName.replace(".", "\\.")} failure`, "i"));
+
+    await expect(Promise.all(protectedFiles.map((name) => readFile(path.join(directory, name), "utf8")))).resolves.toEqual(before);
+  });
+
+  it("rolls back savePlanning and all old-planning derived files when invalidation fails", async () => {
+    const root = await makeRoot();
+    const directory = await makeProject(root);
+    const store = new ProjectStore({root, afterPlanningInvalidation: (name: string) => { if (name === "motion-program.json") throw new Error("injected planning invalidation failure"); }});
+    const planning = makeBundleV2();
+    planning.beats.forEach((beat, index) => { beat.visualData = index % 2 === 0 ? {kind: "cards", cards: [{title:"A",body:"a"},{title:"B",body:"b"}]} : {kind:"process",steps:[{title:"A",description:"a"},{title:"B",description:"b"}]}; });
+    await store.savePlanning("demo-project", planning, null);
+    const assets = {schemaVersion: 1, projectId: "demo-project", assets: [], disclosure: []};
+    await writeFile(path.join(directory, "assets.json"), JSON.stringify(assets));
+    const planningHash = hashPlanningBundle(planning);
+    const director = createDirectorSpecV2(planning, planningHash);
+    await store.saveDirector("demo-project", director, planningHash);
+    const hashes = {planningHash, directorHash: hashPlanningBundle(director), assetsHash: hashPlanningBundle(assets)};
+    await store.saveContinuityPlan("demo-project", createSequenceContinuityPlan(planning, director, hashes), hashes);
+    const protectedFiles = ["planning-bundle.json", "brief.json", "claims.json", "storyboard.json", "narration.txt", "image-prompts.json", "subtitles.json", "timeline.json", "shot-list.csv", "director.json", "continuity-plan.json", "motion-program.json", "render-props.json"];
+    const before = await Promise.all(protectedFiles.map((name) => readFile(path.join(directory, name), "utf8")));
+    const changedPlanning = structuredClone(planning);
+    changedPlanning.beats[0]!.message = "修改后的规划结论";
+
+    await expect(store.savePlanning("demo-project", changedPlanning, planningHash)).rejects.toThrow(/injected planning invalidation failure/i);
+
+    await expect(Promise.all(protectedFiles.map((name) => readFile(path.join(directory, name), "utf8")))).resolves.toEqual(before);
   });
   it("atomically persists a DirectorSpec and compiled timeline bound to V2 planning", async () => {
     const root = await makeRoot();

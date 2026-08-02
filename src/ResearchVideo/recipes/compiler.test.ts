@@ -1,7 +1,9 @@
 import {describe, expect, it} from 'vitest';
 import type {PlanningBundleV2} from '../../../shared/contracts';
 import {createDirectorSpecV2} from '../director-v2';
+import {createSequenceContinuityPlan} from '../continuity';
 import {compileMotionProgramV2} from './compiler';
+import {hashPlanningBundle} from '../../../server/core/hashing';
 
 const source = (): PlanningBundleV2 => ({
   schemaVersion: 2,
@@ -87,5 +89,51 @@ describe('MotionProgram V2 compiler', () => {
       'card-2',
       'card-3',
     ]);
+  });
+
+  it('adds paired boundary tracks and visual pre-entry without moving the master clock', () => {
+    const planning = source();
+    const planningHash = 'a'.repeat(64);
+    const directorHash = 'b'.repeat(64);
+    const director = createDirectorSpecV2(planning, planningHash);
+    const continuityPlan = createSequenceContinuityPlan(planning, director, {planningHash, directorHash, assetsHash: 'd'.repeat(64)});
+    const generatedLineCarry = continuityPlan.boundaries.find((boundary) => boundary.transition.type === 'line-carry');
+    if (generatedLineCarry) generatedLineCarry.transition = {type: 'shared-element-match', durationSeconds: 0.5, matchMode: 'position', fromAnchor: 'title', toAnchor: 'title'};
+    continuityPlan.boundaries[0]!.transition = {type: 'line-carry', durationSeconds: 0.6, direction: 'right', lineWidth: 4};
+    const legacy = compileMotionProgramV2({planning, director, planningHash, directorHash, measuredTimelineHash: 'c'.repeat(64), fps: 30});
+    const continuityHash = hashPlanningBundle(continuityPlan);
+    const program = compileMotionProgramV2({planning, director, planningHash, directorHash, assetsHash: continuityPlan.assetsHash, measuredTimelineHash: 'c'.repeat(64), fps: 30, continuityPlan, continuityHash});
+
+    expect(program.inputs.continuityHash).toBe(continuityHash);
+    expect(program.beats.map((beat) => beat.startFrame)).toEqual(legacy.beats.map((beat) => beat.startFrame));
+    expect(program.beats[1]!.visualStartFrame).toBe(program.beats[1]!.startFrame - 18);
+    const outgoing = program.beats[0]!.tracks.transition.find((track) => track.role === 'outgoing');
+    const incoming = program.beats[1]!.tracks.transition.find((track) => track.role === 'incoming');
+    expect(outgoing).toMatchObject({fromBeatId: 'beat-1', toBeatId: 'beat-2', recipeId: 'line-carry'});
+    expect(incoming).toMatchObject({fromBeatId: 'beat-1', toBeatId: 'beat-2', recipeId: 'line-carry'});
+    expect([incoming?.startFrame, incoming?.endFrame]).toEqual([outgoing?.startFrame, outgoing?.endFrame]);
+    expect(program.beats[0]!.tracks.sound.some((track) => track.bridge && track.endFrame > program.beats[0]!.endFrame)).toBe(true);
+    expect(program.beats.flatMap((beat) => beat.tracks.sound).every((track) => track.endFrame <= program.durationInFrames)).toBe(true);
+  });
+
+  it('rejects a continuity hash that does not match the canonical plan content', () => {
+    const planning = source();
+    const planningHash = 'a'.repeat(64);
+    const directorHash = 'b'.repeat(64);
+    const director = createDirectorSpecV2(planning, planningHash);
+    const continuityPlan = createSequenceContinuityPlan(planning, director, {planningHash, directorHash, assetsHash: 'd'.repeat(64)});
+    expect(() => compileMotionProgramV2({planning, director, planningHash, directorHash, assetsHash: continuityPlan.assetsHash, measuredTimelineHash: 'c'.repeat(64), fps: 30, continuityPlan, continuityHash: 'e'.repeat(64)})).toThrow(/continuity hash/iu);
+  });
+
+  it('requires the current assets hash and rejects a plan bound to different assets', () => {
+    const planning = source();
+    const planningHash = 'a'.repeat(64);
+    const directorHash = 'b'.repeat(64);
+    const director = createDirectorSpecV2(planning, planningHash);
+    const continuityPlan = createSequenceContinuityPlan(planning, director, {planningHash, directorHash, assetsHash: 'd'.repeat(64)});
+    const continuityHash = hashPlanningBundle(continuityPlan);
+    const base = {planning, director, planningHash, directorHash, measuredTimelineHash: 'c'.repeat(64), fps: 30, continuityPlan, continuityHash} as const;
+    expect(() => compileMotionProgramV2(base)).toThrow(/assets hash.*required/iu);
+    expect(() => compileMotionProgramV2({...base, assetsHash: 'f'.repeat(64)})).toThrow(/ASSETS_HASH_MISMATCH/iu);
   });
 });

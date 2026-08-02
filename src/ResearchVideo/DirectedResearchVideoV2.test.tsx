@@ -2,10 +2,12 @@ import {Children, isValidElement, type ReactNode} from 'react';
 import {describe, expect, it} from 'vitest';
 import {normalizePlanningBundle, type PlanningBundleV2} from '../../shared/contracts';
 import {createDirectorSpecV2} from './director-v2';
+import {createSequenceContinuityPlan} from './continuity';
 import {compileMotionProgramV2} from './recipes/compiler';
-import {DirectedResearchVideoV2} from './DirectedResearchVideoV2';
+import {DirectedResearchVideoV2, getActiveVisualBeatIds} from './DirectedResearchVideoV2';
 import {ResearchVideo} from './ResearchVideo';
 import {researchVideoSchema} from './schema';
+import {hashPlanningBundle} from '../../server/core/hashing';
 
 const planning = (): PlanningBundleV2 => ({
   schemaVersion: 2,
@@ -34,5 +36,24 @@ describe('DirectedResearchVideoV2', () => {
     const normalized = normalizePlanningBundle(source);
     const director = createDirectorSpecV2(source, 'a'.repeat(64));
     expect(() => researchVideoSchema.parse({metadata: {title: 'Renderer', language: 'zh-CN', author: 'Test'}, claims: normalized.claims, scenes: normalized.storyboard.scenes, timeline: normalized.timeline, director})).toThrow(/MotionProgram/iu);
+  });
+
+  it('keeps both scene IDs active during a planned overlap while narration starts stay sequential', () => {
+    const source = planning();
+    const normalized = normalizePlanningBundle(source);
+    const planningHash = 'a'.repeat(64);
+    const directorHash = 'b'.repeat(64);
+    const director = createDirectorSpecV2(source, planningHash);
+    const continuityPlan = createSequenceContinuityPlan(source, director, {planningHash, directorHash, assetsHash: 'd'.repeat(64)});
+    const generatedLineCarry = continuityPlan.boundaries.find((boundary) => boundary.transition.type === 'line-carry');
+    if (generatedLineCarry) generatedLineCarry.transition = {type: 'shared-element-match', durationSeconds: 0.5, matchMode: 'position', fromAnchor: 'title', toAnchor: 'title'};
+    continuityPlan.boundaries[0]!.transition = {type: 'line-carry', durationSeconds: 0.6, direction: 'right', lineWidth: 4};
+    const continuityHash = hashPlanningBundle(continuityPlan);
+    const motionProgram = compileMotionProgramV2({planning: source, director, planningHash, directorHash, assetsHash: continuityPlan.assetsHash, measuredTimelineHash: 'c'.repeat(64), fps: 30, continuityPlan, continuityHash});
+    const spec = researchVideoSchema.parse({metadata: {title: 'Renderer', language: 'zh-CN', author: 'Test'}, claims: normalized.claims, scenes: normalized.storyboard.scenes, timeline: normalized.timeline, director, continuityPlan, continuityHash, motionProgram});
+    const boundaryFrame = motionProgram.beats[1]!.startFrame - 1;
+
+    expect(getActiveVisualBeatIds(spec, boundaryFrame)).toEqual(['beat-1', 'beat-2']);
+    expect(motionProgram.beats[1]!.startFrame).toBe(motionProgram.beats[0]!.endFrame);
   });
 });

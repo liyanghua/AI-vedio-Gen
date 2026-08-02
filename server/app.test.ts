@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {createCanvas} from "@napi-rs/canvas";
 import { createWorkbenchApp, type ProjectCreator } from "./app";
 import { ConfirmationTokenStore } from "./core/confirmation";
 import type { JobRecord } from "./services/job-manager";
@@ -12,6 +13,10 @@ import { RunStore } from "./services/run-store";
 import { createDefaultDirectorSpec } from "../src/ResearchVideo/director";
 import {createDirectorSpecV2} from "../src/ResearchVideo/director-v2";
 import { hashPlanningBundle } from "./core";
+import {ReferenceAssetService} from "./services/reference-asset-service";
+import {ImageGenerationService, ImageGenerationServiceError} from "./services/image-generation-service";
+import {RevisionService} from "./services/revision-service";
+import {OpenRouterImageModelCatalog} from "./services/openrouter-image-model-catalog";
 
 const apps: Array<ReturnType<typeof createWorkbenchApp>> = [];
 
@@ -22,7 +27,7 @@ afterEach(async () => {
 
 const multipartBody = (
   fields: Record<string, string>,
-  files: Array<{ name?: string; filename: string; type: string; contents: string }>,
+  files: Array<{ name?: string; filename: string; type: string; contents: string | Buffer }>,
 ) => {
   const boundary = "----workbench-test-boundary";
   const chunks: Buffer[] = [];
@@ -34,11 +39,11 @@ const multipartBody = (
     );
   }
   for (const file of files) {
-    chunks.push(
-      Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${file.name ?? "file"}"; filename="${file.filename}"\r\nContent-Type: ${file.type}\r\n\r\n${file.contents}\r\n`,
-      ),
-    );
+    chunks.push(Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${file.name ?? "file"}"; filename="${file.filename}"\r\nContent-Type: ${file.type}\r\n\r\n`,
+    ));
+    chunks.push(typeof file.contents === "string" ? Buffer.from(file.contents) : file.contents);
+    chunks.push(Buffer.from("\r\n"));
   }
   chunks.push(Buffer.from(`--${boundary}--\r\n`));
   return {
@@ -48,6 +53,136 @@ const multipartBody = (
 };
 
 describe("workbench Fastify app", () => {
+  it.each([
+    ["IMAGE_PROVIDER_UNAUTHORIZED", 401],
+    ["IMAGE_PROVIDER_FORBIDDEN", 403],
+    ["IMAGE_PROVIDER_RATE_LIMITED", 429],
+    ["IMAGE_PROVIDER_SERVER_ERROR", 502],
+  ] as const)("maps %s to HTTP %i", async (code, statusCode) => {
+    const root = await makeRoot();
+    const imageGenerationService = {
+      inspectDraft: async () => { throw new ImageGenerationServiceError(code, "provider failure"); },
+    } as unknown as ImageGenerationService;
+    const app = createWorkbenchApp({root, imageGenerationService});
+    apps.push(app);
+
+    const response = await app.inject({method: "GET", url: "/api/projects/demo-project/image-generation-drafts/beat-1"});
+
+    expect(response.statusCode).toBe(statusCode);
+    expect(response.json()).toMatchObject({error: {code}});
+  });
+
+  it("stages reference-driven image candidates and creates a revision only after confirmed application", async () => {
+    const root = await makeRoot();
+    const directory = await makeProject(root, "demo-project", "ingested");
+    const projects = new ProjectStore({root});
+    const planning = makeBundleV2();
+    planning.beats[0]!.visualStrategy = "generated-image";
+    planning.beats[0]!.assetRequest = {prompt: "企业团队协作", negativePrompt: "水印", required: false, candidates: 2};
+    await projects.savePlanning("demo-project", planning, null);
+    const planningHash = hashPlanningBundle(planning);
+    const statePath = path.join(directory, "state.json");
+    const state = JSON.parse(await readFile(statePath, "utf8"));
+    state.status = "awaiting_preview_approval";
+    await writeFile(statePath, JSON.stringify(state));
+    await writeFile(path.join(directory, "assets.json"), JSON.stringify({schemaVersion: 1, projectId: "demo-project", assets: [], disclosure: []}));
+    const runs = new RunStore({root});
+    const references = new ReferenceAssetService({root, projectStore: projects, idFactory: () => "style-main"});
+    const revisions = new RevisionService({root, projectStore: projects});
+    const generated = createCanvas(1920, 1080);
+    generated.getContext("2d").fillRect(0, 0, 1920, 1080);
+    const generatedPng = Buffer.from(await generated.encode("png"));
+    const defaultModelId = "google/gemini-3.1-flash-lite-image";
+    const modelId = "test/alternate-image";
+    const fetchCatalog = vi.fn(async () => ({data: [{
+      id: defaultModelId,
+      name: "Gemini 3.1 Flash Lite Image",
+      architecture: {input_modalities: ["text", "image"], output_modalities: ["text", "image"]},
+    }, {
+      id: modelId,
+      name: "Alternate Image",
+      architecture: {input_modalities: ["text", "image"], output_modalities: ["image"]},
+    }]}));
+    const imageModelCatalog = new OpenRouterImageModelCatalog({
+      configuredModelIds: [defaultModelId, modelId, "openai/gpt-image-2"],
+      fetchCatalog,
+      clock: () => new Date("2026-07-24T00:00:00.000Z"),
+    });
+    const images = new ImageGenerationService({
+      root,
+      projectStore: projects,
+      referenceAssetService: references,
+      revisionService: revisions,
+      runStore: runs,
+      modelCatalog: imageModelCatalog,
+      apiKey: "test-key",
+      idFactory: () => "image-run-api",
+      requestImage: async () => ({buffer: generatedPng, mediaType: "image/png", width: 1920, height: 1080}),
+    });
+    const app = createWorkbenchApp({root, projectStore: projects, runStore: runs, revisionService: revisions, referenceAssetService: references, imageGenerationService: images, imageModelCatalog});
+    apps.push(app);
+
+    const modelCatalog = await app.inject({method: "GET", url: "/api/image-models"});
+    expect(modelCatalog.statusCode).toBe(200);
+    expect(modelCatalog.json().models).toEqual([
+      expect.objectContaining({modelId: defaultModelId, availability: "available", supportsTextInput: true, supportsImageReferences: true, supportsImageOutput: true}),
+      expect.objectContaining({modelId, availability: "available", supportsTextInput: true, supportsImageReferences: true, supportsImageOutput: true}),
+      expect.objectContaining({modelId: "openai/gpt-image-2", availability: "unavailable", unavailableReason: "OpenRouter 当前未提供"}),
+    ]);
+    await app.inject({method: "GET", url: "/api/image-models"});
+    expect(fetchCatalog).toHaveBeenCalledTimes(1);
+
+    const referenceCanvas = createCanvas(1280, 720);
+    referenceCanvas.getContext("2d").fillRect(0, 0, 1280, 720);
+    const upload = multipartBody(
+      {label: "风格参考", kind: "style", provenance: "用户上传"},
+      [{filename: "style.png", type: "image/png", contents: Buffer.from(await referenceCanvas.encode("png"))}],
+    );
+    const added = await app.inject({method: "POST", url: "/api/projects/demo-project/reference-assets", ...upload});
+    expect(added.statusCode, added.body).toBe(201);
+    expect(added.json()).toMatchObject({assetId: "style-main", label: "风格参考"});
+    const listed = await app.inject({method: "GET", url: "/api/projects/demo-project/reference-assets"});
+    expect(listed.json().assets).toHaveLength(1);
+
+    const initialDraft = await app.inject({method: "GET", url: "/api/projects/demo-project/image-generation-drafts/beat-1"});
+    expect(initialDraft.statusCode).toBe(200);
+    const draft = {...initialDraft.json().draft, referenceAssetIds: ["style-main"], negativePrompt: "水印、可读文字"};
+    const savedDraft = await app.inject({method: "PUT", url: "/api/projects/demo-project/image-generation-drafts/beat-1", payload: draft});
+    expect(savedDraft.statusCode).toBe(200);
+    const selectedPreview = await app.inject({method: "GET", url: `/api/projects/demo-project/image-generation-drafts/beat-1?modelId=${encodeURIComponent(modelId)}`});
+    expect(selectedPreview.statusCode).toBe(200);
+    expect(selectedPreview.json()).toMatchObject({model: modelId, resolvedRequests: expect.arrayContaining([expect.objectContaining({model: modelId})])});
+
+    const referenceHashes = [{assetId: "style-main", sha256: added.json().sha256}];
+    const generationConfirmation = await app.inject({method: "POST", url: "/api/projects/demo-project/image-generation-confirmations", payload: {
+      action: "generate-image-candidates", modelId, beatId: "beat-1", planningHash, draftHash: savedDraft.json().draftHash, referenceHashes,
+    }});
+    expect(generationConfirmation.statusCode).toBe(201);
+    const wrongModel = await app.inject({method: "POST", url: "/api/projects/demo-project/image-generation-runs", payload: {
+      modelId: "openai/gpt-image-2", beatId: "beat-1", planningHash, draftHash: savedDraft.json().draftHash, referenceHashes, confirmationToken: generationConfirmation.json().token,
+    }});
+    expect(wrongModel.statusCode).toBe(400);
+    expect(wrongModel.json()).toMatchObject({error: {code: "CONFIRMATION_INVALID"}});
+    const started = await app.inject({method: "POST", url: "/api/projects/demo-project/image-generation-runs", payload: {
+      modelId, beatId: "beat-1", planningHash, draftHash: savedDraft.json().draftHash, referenceHashes, confirmationToken: generationConfirmation.json().token,
+    }});
+    expect(started.statusCode).toBe(202);
+    expect(started.json()).toMatchObject({accepted: true, runId: "image-run-api"});
+    await vi.waitFor(async () => expect((await runs.get("demo-project", "image-run-api")).status).toBe("completed"));
+    await expect(readFile(path.join(root, "video-projects/demo-project-r2/project.json"))).rejects.toMatchObject({code: "ENOENT"});
+    const result = await images.result("demo-project", "image-run-api");
+    expect(result.candidates.map((candidate) => candidate.requestHash)).toEqual(selectedPreview.json().resolvedRequests.map((request: {requestHash: string}) => request.requestHash));
+
+    const applyConfirmation = await app.inject({method: "POST", url: "/api/projects/demo-project/image-generation-confirmations", payload: {
+      action: "apply-image-candidate", runId: "image-run-api", planningHash, draftHash: savedDraft.json().draftHash, candidateId: result.candidates[0]!.candidateId,
+    }});
+    expect(applyConfirmation.statusCode).toBe(201);
+    const applied = await app.inject({method: "POST", url: "/api/projects/demo-project/image-generation-runs/image-run-api/apply", payload: {
+      planningHash, draftHash: savedDraft.json().draftHash, candidateId: result.candidates[0]!.candidateId, confirmationToken: applyConfirmation.json().token,
+    }});
+    expect(applied.statusCode).toBe(201);
+    expect(applied.json()).toMatchObject({projectId: "demo-project-r2", fallback: false});
+  });
   it("returns compatible explainable shot recipe candidates for one Beat", async () => {
     const root = await makeRoot();
     await makeProject(root);
@@ -103,7 +238,7 @@ describe("workbench Fastify app", () => {
     expect(directorResponse.json()).toMatchObject({projectId: "demo-project", planningHash});
     const workspace = await app.inject({method: "GET", url: "/api/projects/demo-project/review-workspace"});
     expect(workspace.statusCode).toBe(200);
-    expect(workspace.json()).toMatchObject({projectId: "demo-project", planningHash, directorHash});
+    expect(workspace.json()).toMatchObject({projectId: "demo-project", planningHash, directorHash, continuityPlan: null, continuityHash: null});
 
     const changedDirector = structuredClone(director);
     changedDirector.beats[0].motionCues[1].intensity = 0.95;
@@ -241,7 +376,7 @@ describe("workbench Fastify app", () => {
       piConfigured: true,
       model: "test-model",
       protocolVersion: 3,
-      contractVersion: "2026-07-23.image-regeneration-v1",
+      contractVersion: "2026-07-23.reference-image-workbench-v1",
       buildVersion: "motionkit-local-1.0.0",
       serverInstanceId: expect.stringMatching(/^[a-f0-9-]{36}$/u),
       startedAt: expect.stringMatching(/^2026-|^20/u),
@@ -844,7 +979,7 @@ describe("workbench Fastify app", () => {
       piConfigured: true,
       model: "test-model",
       protocolVersion: 3,
-      contractVersion: "2026-07-23.image-regeneration-v1",
+      contractVersion: "2026-07-23.reference-image-workbench-v1",
       buildVersion: "motionkit-local-1.0.0",
       capabilities: expect.arrayContaining(["design-tuning", "agent-run-recovery"]),
     });

@@ -49,7 +49,7 @@ describe('DirectorSpec V2', () => {
     expect(directorSpecV2Schema.safeParse(value).success).toBe(false);
   });
 
-  it('reports stale planning, missing anchors and adjacent family repetition', () => {
+  it('reports stale planning and missing anchors while allowing an adjacent family pair', () => {
     const source = planning();
     const director = createDirectorSpecV2(source, 'a'.repeat(64));
     director.planningHash = 'b'.repeat(64);
@@ -58,6 +58,6 @@ describe('DirectorSpec V2', () => {
     const codes = validateDirectorSpecV2(source, director, 'a'.repeat(64)).map((issue) => issue.code);
     expect(codes).toContain('PLANNING_HASH');
     expect(codes).toContain('ANCHOR_BINDING_INVALID');
-    expect(codes).toContain('ADJACENT_RECIPE_FAMILY');
+    expect(codes).not.toContain('ADJACENT_RECIPE_FAMILY');
   });
 });

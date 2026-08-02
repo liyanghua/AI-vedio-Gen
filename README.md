@@ -2,6 +2,12 @@
 
 一个只在本地运行的 Remotion 工作区，用 React 和 TypeScript 制作、预览并导出可编程视频。
 
+图片参考资产、候选生成与修订应用流程见 [Toonflow 式参考资产与图片工作台](docs/toonflow-reference-image-workbench.md)。
+
+图片工作台支持 OpenRouter 和阿里云 DashScope。使用 DashScope 时配置 `IMAGE_PROVIDER=aliyun`、`image_alios_key`、`dash_scope_url` 和 `model_name`；Workbench 会直接读取项目根目录 `.env`，模型下拉框只展示当前配置的 DashScope 模型。`dash_scope_url` 可以是 OpenAI 兼容基地址（例如 `/compatible-mode/v1`，系统会补全 `/images/generations`）或 DashScope 多模态生成完整端点；只有多模态端点会启用参考图。TTS 仍独立使用 `OPENROUTER_API_KEY`。
+
+使用 OpenRouter 图片时，通过 `OPENROUTER_IMAGE_MODELS` 配置可手动选择的模型白名单，`OPENROUTER_IMAGE_MODEL` 保留为默认模型。若公共目录未提供某个模型，界面会保留显示但禁用该选项；生成失败后不会自动切换模型，必须由用户重新选择并确认。
+
 ## 环境
 
 - Node.js 20 或更高版本，推荐 Node.js 22
@@ -159,6 +165,20 @@ npm run video:check -- --project report-demo
 
 ```bash
 npm run video:approve -- --project report-demo
+```
+
+从已批准或更晚状态创建仅重建连续性规划的新修订（例如 `r11` 到 `r12`）：
+
+```bash
+npm run video:continuity -- --project report-demo-r11
+```
+
+新连续性修订会在语义 Cue、音频、图片和内容 Hash 全部一致后自动继承非渲染质量数据。
+若修订由旧版本代码创建且缺少 `quality-report.json`，可只刷新本地质量快照，不会调用
+TTS 或图片模型：
+
+```bash
+npm run video:quality:refresh -- --project report-demo-r12
 ```
 
 ### 2. 生成与渲染

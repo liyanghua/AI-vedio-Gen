@@ -70,11 +70,11 @@ const health = (piConfigured = true, model: string | null = "test-model"): Healt
   piConfigured,
   model,
   protocolVersion: 3,
-  contractVersion: "2026-07-23.image-regeneration-v1",
+  contractVersion: "2026-07-23.reference-image-workbench-v1",
   buildVersion: "motionkit-local-1.0.0",
   serverInstanceId: "test-server",
   startedAt: "2026-07-22T00:00:00.000Z",
-  capabilities: ["design-tuning", "design-tuning-tools-v2", "image-regeneration-v1", "agent-run-recovery", "workbench-issue-handoff"],
+  capabilities: ["design-tuning", "design-tuning-tools-v2", "image-regeneration-v1", "reference-image-workbench-v1", "agent-run-recovery", "workbench-issue-handoff"],
 });
 
 const detail = (projectId: string, title: string): ProjectDetail => ({
@@ -794,11 +794,11 @@ describe("Research Video Workbench", () => {
       piConfigured: true,
       model: "aicodemirror/gpt-5.6-sol",
       protocolVersion: 3,
-      contractVersion: "2026-07-23.image-regeneration-v1",
+      contractVersion: "2026-07-23.reference-image-workbench-v1",
       buildVersion: "motionkit-local-1.0.0",
       serverInstanceId: "test-server",
       startedAt: "2026-07-22T00:00:00.000Z",
-      capabilities: ["design-tuning", "design-tuning-tools-v2", "image-regeneration-v1"],
+      capabilities: ["design-tuning", "design-tuning-tools-v2", "image-regeneration-v1", "reference-image-workbench-v1"],
     });
     vi.mocked(api.projects).mockResolvedValue([ready.summary]);
     vi.mocked(api.project).mockResolvedValue(ready);

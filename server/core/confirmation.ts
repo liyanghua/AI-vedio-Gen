@@ -8,9 +8,11 @@ import { validateProjectId } from "./safety";
 
 export const CONFIRMATION_TTL_MS = 5 * 60 * 1_000;
 
+export type ConfirmationAction = WorkbenchAction | "generate-image-candidates" | "apply-image-candidate";
+
 export interface ConfirmationBinding {
   projectId: string;
-  action: WorkbenchAction;
+  action: ConfirmationAction;
   inputHash: string;
   scope?: string;
 }
@@ -24,7 +26,11 @@ interface ConfirmationTokenStoreOptions {
   ttlMs?: number;
 }
 
-const protectedActions = new Set<WorkbenchAction>(confirmationProtectedActions);
+const protectedActions = new Set<ConfirmationAction>([
+  ...confirmationProtectedActions,
+  "generate-image-candidates",
+  "apply-image-candidate",
+]);
 
 const validateBinding = (binding: ConfirmationBinding): ConfirmationBinding => {
   validateProjectId(binding.projectId);

@@ -3,7 +3,7 @@ import type {RunRecord, WorkbenchAction} from "../../../shared";
 import {api} from "../api";
 
 const kindLabels: Record<RunRecord["kind"], string> = {
-  "agent-planning": "策划生成", "agent-design-tuning": "设计调优", "plan-ready": "提交策划", approve: "批准策划", "approve-preview": "批准预览",
+  "agent-planning": "策划生成", "agent-design-tuning": "设计调优", "image-generation": "图片候选生成", "plan-ready": "提交策划", approve: "批准策划", "approve-preview": "批准预览",
   "regenerate-images": "图片专项重生", assets: "素材生成", preview: "预览生成", final: "正式成片渲染",
 };
 const stageLabels: Record<string, string> = {

@@ -17,8 +17,10 @@ import {
   recipeRecommendationsArtifactSchema,
 } from "../src/ResearchVideo/recipes/contracts";
 import {visualAuditSchema, visualStyleOverridesSchema} from "../src/ResearchVideo/visual-style";
+import {sequenceContinuityPlanSchema, type SequenceContinuityHashes, type SequenceContinuityPlan} from "../src/ResearchVideo/continuity";
 
-export {directorSpecV2Schema, motionProgramV2Schema, recipeRecommendationSchema, recipeRecommendationsArtifactSchema, visualAuditSchema, visualStyleOverridesSchema};
+export {directorSpecV2Schema, motionProgramV2Schema, recipeRecommendationSchema, recipeRecommendationsArtifactSchema, sequenceContinuityPlanSchema, visualAuditSchema, visualStyleOverridesSchema};
+export type {SequenceContinuityHashes, SequenceContinuityPlan};
 
 const projectIdSchema = z
   .string()
@@ -92,6 +94,7 @@ export const previewReviewSchema = z.object({
 export const runKinds = [
   "agent-planning",
   "agent-design-tuning",
+  "image-generation",
   "plan-ready",
   "approve",
   "approve-preview",
@@ -124,7 +127,10 @@ const runArtifactSchema = z.object({
   artifactId: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
   label: text(120),
   kind: z.enum(["planning", "video", "image", "audio", "report", "file"]),
-  file: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,239}$/).optional(),
+  file: z.string()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,239}$/)
+    .refine((value) => value.split("/").every((segment) => segment !== "." && segment !== ".."), "Artifact path traversal is forbidden.")
+    .optional(),
   sha256: sha256Schema.optional(),
   bytes: z.number().int().nonnegative().optional(),
   available: z.boolean(),
@@ -595,6 +601,8 @@ export const reviewWorkspaceSchema = z.object({
   previewReview: previewReviewSchema.nullable(),
   compiledTimeline: compiledDirectedTimelineSchema.nullable(),
   motionProgram: motionProgramV2Schema.nullable().optional(),
+  continuityPlan: sequenceContinuityPlanSchema.nullable().optional(),
+  continuityHash: sha256Schema.nullable().optional(),
   recipeRecommendations: recipeRecommendationsArtifactSchema.nullable().optional(),
 }).strict();
 

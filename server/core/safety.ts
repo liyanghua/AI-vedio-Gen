@@ -13,6 +13,8 @@ export const ARTIFACT_PATHS = [
   "subtitles.json",
   "timeline.json",
   "render-props.json",
+  "continuity-plan.json",
+  "motion-program.json",
   "assets.json",
   "quality-report.json",
   "shot-list.csv",

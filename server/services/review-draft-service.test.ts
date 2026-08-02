@@ -3,6 +3,7 @@ import path from 'node:path';
 import {afterEach, describe, expect, it} from 'vitest';
 import {createDefaultDirectorSpec} from '../../src/ResearchVideo/director';
 import {createDirectorSpecV2} from '../../src/ResearchVideo/director-v2';
+import {createSequenceContinuityPlan} from '../../src/ResearchVideo/continuity';
 import {recommendRecipes} from '../../src/ResearchVideo/recipes/selection';
 import {hashPlanningBundle} from '../core';
 import {cleanupRoots, makeBundleV2, makeProject, makeRoot} from '../test-fixtures';
@@ -28,6 +29,63 @@ const setup = async () => {
 };
 
 describe('ReviewDraftService', () => {
+  it('exposes a validated continuity plan and canonical hash, or explicit nulls when absent', async () => {
+    const root = await makeRoot();
+    const directory = await makeProject(root);
+    const projects = new ProjectStore({root});
+    const planning = makeBundleV2();
+    planning.beats.forEach((beat, index) => {
+      beat.visualData = index % 2 === 0
+        ? {kind: 'cards', cards: [{title: 'A', body: 'a'}, {title: 'B', body: 'b'}, {title: 'C', body: 'c'}]}
+        : {kind: 'process', steps: [{title: 'A', description: 'a'}, {title: 'B', description: 'b'}]};
+    });
+    await projects.savePlanning('demo-project', planning, null);
+    const planningHash = hashPlanningBundle(planning);
+    const director = createDirectorSpecV2(planning, planningHash);
+    await projects.saveDirector('demo-project', director, planningHash);
+    await writeFile(path.join(directory, 'assets.json'), JSON.stringify({schemaVersion: 1, projectId: 'demo-project', assets: [], disclosure: []}));
+    const service = new ReviewDraftService({root, projectStore: projects, revisionService: new RevisionService({root, projectStore: projects})});
+
+    await expect(service.workspace('demo-project')).resolves.toMatchObject({
+      continuityPlan: null,
+      continuityHash: null,
+    });
+
+    const assets = JSON.parse(await readFile(path.join(directory, 'assets.json'), 'utf8'));
+    const hashes = {planningHash, directorHash: hashPlanningBundle(director), assetsHash: hashPlanningBundle(assets)};
+    const plan = createSequenceContinuityPlan(planning, director, hashes);
+    await projects.saveContinuityPlan('demo-project', plan, hashes);
+
+    await expect(service.workspace('demo-project')).resolves.toMatchObject({
+      continuityPlan: plan,
+      continuityHash: hashPlanningBundle(plan),
+    });
+  });
+
+  it('does not expose a stale continuity plan as valid', async () => {
+    const root = await makeRoot();
+    const directory = await makeProject(root);
+    const projects = new ProjectStore({root});
+    const planning = makeBundleV2();
+    planning.beats.forEach((beat, index) => {
+      beat.visualData = index % 2 === 0
+        ? {kind: 'cards', cards: [{title: 'A', body: 'a'}, {title: 'B', body: 'b'}, {title: 'C', body: 'c'}]}
+        : {kind: 'process', steps: [{title: 'A', description: 'a'}, {title: 'B', description: 'b'}]};
+    });
+    await projects.savePlanning('demo-project', planning, null);
+    const planningHash = hashPlanningBundle(planning);
+    const director = createDirectorSpecV2(planning, planningHash);
+    await projects.saveDirector('demo-project', director, planningHash);
+    await writeFile(path.join(directory, 'assets.json'), JSON.stringify({schemaVersion: 1, projectId: 'demo-project', assets: [], disclosure: []}));
+    const assets = JSON.parse(await readFile(path.join(directory, 'assets.json'), 'utf8'));
+    const hashes = {planningHash, directorHash: hashPlanningBundle(director), assetsHash: hashPlanningBundle(assets)};
+    const plan = createSequenceContinuityPlan(planning, director, hashes);
+    await writeFile(path.join(directory, 'continuity-plan.json'), JSON.stringify({...plan, assetsHash: '0'.repeat(64)}));
+
+    const service = new ReviewDraftService({root, projectStore: projects, revisionService: new RevisionService({root, projectStore: projects})});
+    await expect(service.workspace('demo-project')).resolves.toMatchObject({continuityPlan: null, continuityHash: null});
+  });
+
   it('applies a V2 recipe parameter change with field-level diff and rebased derived artifacts', async () => {
     const root = await makeRoot();
     const directory = await makeProject(root);

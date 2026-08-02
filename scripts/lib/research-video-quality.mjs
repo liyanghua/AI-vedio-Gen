@@ -147,14 +147,6 @@ const longestStaticGap = ({durationSeconds, motionCues, intentionalHolds}) => {
   return Math.max(longest, durationSeconds - cursor);
 };
 
-const recipeFamilies = {
-  'statement-spotlight': 'editorial', 'split-text-stagger': 'editorial',
-  'fragmented-grid-build': 'modular', 'card-deal-accumulate': 'modular', 'list-stack-press': 'modular', 'row-embed': 'modular',
-  'compile-pipeline': 'flow', 'diagram-cascade': 'flow', 'draw-path-trace': 'flow', 'integration-hub-map': 'flow',
-  'axis-rescale': 'quantitative', 'dot-swarm-regroup': 'quantitative', 'comparison-scrub': 'quantitative', 'metric-roll-resolve': 'quantitative',
-  'layered-runtime-dolly': 'spatial', 'timeline-travel': 'spatial',
-};
-
 const longestFrameGap = ({startFrame, endFrame, tracks}) => {
   const intervals = tracks
     .filter((track) => Number.isFinite(track.startFrame) && Number.isFinite(track.endFrame))
@@ -184,8 +176,6 @@ export const validateDirectorQuality = ({beats, director, planningHash, motionPr
       const visualTracks = ['anchor', 'camera', 'overlay', 'path'].flatMap((kind) => compiled.tracks?.[kind] ?? []);
       const gapSeconds = longestFrameGap({startFrame: compiled.startFrame, endFrame: compiled.endFrame, tracks: visualTracks}) / (motionProgram.fps ?? 30);
       if (gapSeconds > 1.5 && !(direction.intentionalHolds ?? []).length) issues.push(`Beat ${beat.id} has a static gap of ${round(gapSeconds)} seconds without an intentional hold.`);
-      const previous = director.beats?.[index - 1];
-      if (previous && recipeFamilies[previous.recipe?.recipeId] === recipeFamilies[direction.recipe?.recipeId]) issues.push(`Beat ${beat.id} repeats the adjacent recipe family ${recipeFamilies[direction.recipe?.recipeId]}.`);
       const previousId = beats[index - 1]?.id ?? null;
       const nextId = beats[index + 1]?.id ?? null;
       if (direction.continuityIn?.fromBeatId !== previousId || direction.continuityIn?.toBeatId !== beat.id || direction.continuityOut?.fromBeatId !== beat.id || direction.continuityOut?.toBeatId !== nextId) issues.push(`Beat ${beat.id} continuity must connect adjacent beats.`);

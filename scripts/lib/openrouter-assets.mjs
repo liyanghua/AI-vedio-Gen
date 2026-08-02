@@ -24,9 +24,15 @@ export const parseEnv = (source) => {
   return values;
 };
 
-export const buildImageRequest = ({model, prompt}) => ({
+export const buildImageRequest = ({model, prompt, references = []}) => ({
   model,
-  messages: [{role: 'user', content: prompt}],
+  messages: [{role: 'user', content: references.length === 0 ? prompt : [
+    {type: 'text', text: prompt},
+    ...references.map((reference) => ({
+      type: 'image_url',
+      image_url: {url: `data:${reference.mediaType};base64,${reference.buffer.toString('base64')}`},
+    })),
+  ]}],
   modalities: ['image', 'text'],
   image_config: {aspect_ratio: '16:9'},
 });

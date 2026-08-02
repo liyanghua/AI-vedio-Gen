@@ -5,6 +5,7 @@ import {afterEach, describe, expect, it} from 'vitest';
 import {
   checkResearchVideoProject,
   createDraftArtifacts,
+  hashCanonicalJson,
   validatePlanningArtifacts,
   validateResearchPackage,
 } from './research-video-package.mjs';
@@ -98,6 +99,56 @@ describe('research video planning package', () => {
       renderPropsHash: 'b'.repeat(64),
     });
     expect(result.issues.join('\n')).toMatch(/stale.*preview/i);
+  });
+
+  it('blocks a formal package when an existing continuity plan is missing boundaries', () => {
+    const result = validateResearchPackage({
+      project: {schemaVersion: 1, id: 'demo'},
+      state: {status: 'approved'},
+      claims: [],
+      renderProps: {claims: []},
+      formal: true,
+      continuityPlan: {schemaVersion: 1, boundaries: []},
+      expectedBoundaryCount: 11,
+    });
+    expect(result.issues.join('\n')).toMatch(/continuity.*boundar/i);
+  });
+
+  it('blocks formal render props that embed continuity without the artifact file', () => {
+    const embedded = {schemaVersion: 1, boundaries: [{fromBeatId: 'S01', toBeatId: 'S02'}]};
+    const result = validateResearchPackage({
+      project: {schemaVersion: 1, id: 'demo'}, state: {status: 'approved'}, claims: [], formal: true,
+      renderProps: {claims: [], continuityPlan: embedded, continuityHash: hashCanonicalJson(embedded), motionProgram: {inputs: {continuityHash: hashCanonicalJson(embedded)}}},
+      continuityPlan: null,
+      expectedSceneIds: ['S01', 'S02'],
+    });
+    expect(result.issues.join('\n')).toMatch(/continuity-plan\.json.*required/i);
+  });
+
+  it.each([
+    [[{fromBeatId: 'S02', toBeatId: 'S03'}, {fromBeatId: 'S01', toBeatId: 'S02'}], 'reordered'],
+    [[{fromBeatId: 'S01', toBeatId: 'S02'}, {fromBeatId: 'S01', toBeatId: 'S02'}], 'duplicate'],
+  ])('blocks %s continuity boundaries even when the count matches', (boundaries) => {
+    const continuityPlan = {schemaVersion: 1, boundaries};
+    const continuityHash = hashCanonicalJson(continuityPlan);
+    const result = validateResearchPackage({
+      project: {schemaVersion: 1, id: 'demo'}, state: {status: 'approved'}, claims: [], formal: true,
+      renderProps: {claims: [], continuityPlan, continuityHash, motionProgram: {inputs: {continuityHash}}},
+      continuityPlan,
+      expectedSceneIds: ['S01', 'S02', 'S03'],
+    });
+    expect(result.issues.join('\n')).toMatch(/ordered adjacent/i);
+  });
+
+  it('recomputes the canonical continuity hash instead of trusting matching strings', () => {
+    const continuityPlan = {schemaVersion: 1, boundaries: [{fromBeatId: 'S01', toBeatId: 'S02'}]};
+    const result = validateResearchPackage({
+      project: {schemaVersion: 1, id: 'demo'}, state: {status: 'approved'}, claims: [], formal: true,
+      renderProps: {claims: [], continuityPlan, continuityHash: 'e'.repeat(64), motionProgram: {inputs: {continuityHash: 'e'.repeat(64)}}},
+      continuityPlan,
+      expectedSceneIds: ['S01', 'S02'],
+    });
+    expect(result.issues.join('\n')).toMatch(/canonical.*hash/i);
   });
 
   it('accepts only complete and internally consistent planning artifacts', () => {

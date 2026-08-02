@@ -24,7 +24,7 @@ describe('image regeneration helpers', () => {
       schemaVersion: 1,
       projectId: 'source',
       assets: [
-        {kind: 'audio', file: 'audio/narration/final/s01.mp3'},
+        {kind: 'audio', file: 'audio/narration/final/s01.mp3', sceneId: 'beat-a'},
         {kind: 'image', file: 'images/beat-a.png', sceneId: 'beat-a'},
         {kind: 'image', file: 'images/beat-c.png', sceneId: 'beat-c'},
       ],
@@ -47,7 +47,7 @@ describe('image regeneration helpers', () => {
 
     expect(merged.projectId).toBe('target');
     expect(merged.assets).toEqual(expect.arrayContaining([
-      expect.objectContaining({kind: 'audio'}),
+      expect.objectContaining({kind: 'audio', file: 'audio/narration/final/s01.mp3', sceneId: 'beat-a'}),
       expect.objectContaining({sceneId: 'beat-c'}),
       expect.objectContaining({sceneId: 'beat-a', file: 'images/beat-a.png'}),
     ]));

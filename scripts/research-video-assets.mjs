@@ -5,7 +5,7 @@ import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {measureIntegratedLoudness, generateBrandAmbient, AMBIENT_NARRATION_DELTA_DB, AMBIENT_TAIL_SECONDS} from './lib/brand-ambient.mjs';
 import {buildNarrationRequest, normalizeNarrationPronunciation, parseEnv} from './lib/openrouter-assets.mjs';
-import {normalizeGeneratedImage, requestOpenRouterImage} from './lib/openrouter-image-client.mjs';
+import {requestConfiguredImage, resolveImageProviderConfig} from './lib/image-provider.mjs';
 import {generateBeatImageCandidates} from './lib/research-video-images.mjs';
 import {buildUpdatedRenderProps, chooseNarrationTempo, removeUnavailableImages} from './lib/research-video-media.mjs';
 import {buildCuePlan, finalizeCuePlan, summarizeNarrationFailures} from './lib/research-video-cues.mjs';
@@ -93,12 +93,6 @@ const normalizeNarration = async ({rawPath, finalPath, tempo}) => {
   ]);
 };
 
-const requestGeneratedImage = async ({apiKey, model, prompt, timeoutMs}) => {
-  const image = await requestOpenRouterImage({apiKey, model, prompt, timeoutMs});
-  const normalized = await normalizeGeneratedImage(image);
-  return {...normalized, usage: image.usage, attempts: image.attempts};
-};
-
 const assetEntry = async ({publicDirectory, file, kind, extra = {}}) => {
   const filePath = path.join(publicDirectory, file);
   const buffer = await readFile(filePath);
@@ -126,8 +120,9 @@ const run = async () => {
   const env = {...parseEnv(envFile), ...process.env};
   const apiKey = env.OPENROUTER_API_KEY;
   const model = env.OPENROUTER_TTS_MODEL || 'x-ai/grok-voice-tts-1.0';
-  const imageProvider = env.IMAGE_PROVIDER || 'openrouter';
-  const imageModel = env.OPENROUTER_IMAGE_MODEL || 'google/gemini-3.1-flash-lite-image';
+  const imageConfiguration = resolveImageProviderConfig(env);
+  const imageProvider = imageConfiguration.provider;
+  const imageModel = imageConfiguration.model;
   const imageTimeoutMs = Number(env.IMAGE_REQUEST_TIMEOUT_MS || 600_000);
   const voice = 'Ara';
   if (!apiKey) throw new Error('OPENROUTER_API_KEY is missing from .env or the process environment.');
@@ -309,13 +304,16 @@ const run = async () => {
     const generatedImages = [];
     const imageRequests = [];
     if (planningSource?.schemaVersion === 2) {
-      if (imageProvider.toLowerCase() !== 'openrouter' && planningSource.beats.some((beat) => beat.assetRequest)) throw new Error(`Unsupported IMAGE_PROVIDER: ${imageProvider}.`);
       const candidateDirectory = path.join(stagedPublic, 'images/candidates');
       await mkdir(candidateDirectory, {recursive: true});
       for (const beat of planningSource.beats.filter((item) => item.assetRequest)) {
         const generated = await generateBeatImageCandidates({
-          beat, model: imageModel, provider: 'OpenRouter',
-          requestImage: ({model: requestedModel, prompt}) => requestGeneratedImage({apiKey, model: requestedModel, prompt, timeoutMs: imageTimeoutMs}),
+          beat, model: imageModel, provider: imageProvider === 'dashscope' ? 'DashScope' : 'OpenRouter',
+          requestImage: ({model: requestedModel, prompt}) => requestConfiguredImage({
+            configuration: {...imageConfiguration, model: requestedModel},
+            prompt: beat.assetRequest.negativePrompt ? `${prompt}\n\n禁止项：${beat.assetRequest.negativePrompt}` : prompt,
+            timeoutMs: imageTimeoutMs,
+          }),
         });
         imageRequests.push({beatId: beat.id, required: beat.assetRequest.required, fallback: generated.fallback, errors: generated.errors});
         for (const candidate of generated.candidates) {

@@ -1205,6 +1205,12 @@ export const App = () => {
                     }}
                     onRegenerateImages={requestImageRegeneration}
                     imageRegenerationDisabledReason={state.healthCompatible ? null : "前后端版本不一致，需要重启 Workbench 服务后重试。"}
+                    onImageRevisionApplied={(projectId) => {
+                      void state.refreshProjects().then(() => {
+                        state.setProjectId(projectId);
+                        setActiveArtifact("质量");
+                      });
+                    }}
                     onApprovePreview={() => requestAction("approve-preview")}
                   />
                 )}

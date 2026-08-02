@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {directorSpecV2Schema} from './director-v2';
 import {motionProgramV2Schema} from './recipes/contracts';
+import {sequenceContinuityPlanSchema} from './continuity';
 import {anchorVisualStyleSchema} from './visual-style';
 
 const text = (max: number) => z.string().trim().min(1).max(max);
@@ -478,6 +479,8 @@ export const researchVideoStudioSchema = z
     director: z.union([renderDirectorSpecSchema, directorSpecV2Schema]).optional(),
     directedTimeline: renderDirectedTimelineSchema.optional(),
     motionProgram: motionProgramV2Schema.optional(),
+    continuityPlan: sequenceContinuityPlanSchema.optional(),
+    continuityHash: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   })
   .strict();
 
@@ -511,6 +514,14 @@ export const researchVideoSchema = researchVideoStudioSchema.superRefine(
       if (JSON.stringify(programIds) !== JSON.stringify(timelineIds)) context.addIssue({code: z.ZodIssueCode.custom, message: 'MotionProgram Beat order must match the render timeline.', path: ['motionProgram', 'beats']});
       if (spec.motionProgram.durationInFrames !== spec.timeline.entries.at(-1)?.endFrame) context.addIssue({code: z.ZodIssueCode.custom, message: 'MotionProgram duration must match the render timeline.', path: ['motionProgram', 'durationInFrames']});
       if (spec.director?.schemaVersion === 2 && spec.motionProgram.inputs.planningHash !== spec.director.planningHash) context.addIssue({code: z.ZodIssueCode.custom, message: 'MotionProgram planning Hash must match DirectorSpec.', path: ['motionProgram', 'inputs', 'planningHash']});
+    }
+    if (Boolean(spec.continuityPlan) !== Boolean(spec.continuityHash)) context.addIssue({code: z.ZodIssueCode.custom, message: 'Continuity plan and continuity Hash must be supplied together.', path: ['continuityPlan']});
+    if (spec.continuityPlan) {
+      if (spec.director?.schemaVersion !== 2 || !spec.motionProgram) context.addIssue({code: z.ZodIssueCode.custom, message: 'SequenceContinuityPlan requires DirectorSpec and MotionProgram V2.', path: ['continuityPlan']});
+      if (spec.director?.schemaVersion === 2 && spec.continuityPlan.planningHash !== spec.director.planningHash) context.addIssue({code: z.ZodIssueCode.custom, message: 'Continuity planning Hash must match DirectorSpec.', path: ['continuityPlan', 'planningHash']});
+      if (spec.motionProgram?.inputs.continuityHash !== spec.continuityHash) context.addIssue({code: z.ZodIssueCode.custom, message: 'MotionProgram continuity Hash must match render props.', path: ['motionProgram', 'inputs', 'continuityHash']});
+    } else if (spec.motionProgram?.inputs.continuityHash) {
+      context.addIssue({code: z.ZodIssueCode.custom, message: 'MotionProgram continuity Hash requires a continuity plan.', path: ['motionProgram', 'inputs', 'continuityHash']});
     }
 
     spec.scenes.forEach((scene, sceneIndex) => {

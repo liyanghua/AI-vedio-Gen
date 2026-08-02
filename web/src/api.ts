@@ -1,4 +1,23 @@
-import type { AssetBuild, PlanningBundle, PlanningBundleV2, PreviewReview, ReviewDraft, ReviewDraftDiff, ReviewWorkspace, RunRecord, WorkbenchAction } from "../../shared";
+import type {
+  AssetBuild,
+  ImageGenerationApplyRequest,
+  ImageGenerationConfirmationRequest,
+  ImageGenerationDraft,
+  ImageGenerationResult,
+  ImageGenerationStartRequest,
+  ImageModelCandidate,
+  PlanningBundle,
+  PlanningBundleV2,
+  PreviewReview,
+  ReferenceAsset,
+  ReferenceAssetLedger,
+  ResolvedImageRequest,
+  ReviewDraft,
+  ReviewDraftDiff,
+  ReviewWorkspace,
+  RunRecord,
+  WorkbenchAction,
+} from "../../shared";
 import type {DirectorSpec} from "../../src/ResearchVideo/director";
 import type {DirectorSpecV2} from "../../src/ResearchVideo/director-v2";
 import type {RecipeRecommendation, ShotRecipeDefinition} from "../../src/ResearchVideo/recipes/contracts";
@@ -129,8 +148,18 @@ export interface BeatPreviewDescriptor {
   cacheKey: string;
 }
 
+export interface ImageGenerationInspection {
+  draft: ImageGenerationDraft;
+  draftHash: string;
+  saved: boolean;
+  model: string;
+  references: ReferenceAsset[];
+  resolvedRequests: ResolvedImageRequest[];
+}
+
 export const api = {
   health: () => request<Health>("/api/health").then(assertCompatibleHealth),
+  imageModels: () => request<{models: ImageModelCandidate[]}>("/api/image-models"),
   projects: () => request<ProjectSummary[]>("/api/projects"),
   project: (projectId: string) =>
     request<ProjectDetail>(projectPath(projectId)),
@@ -221,6 +250,28 @@ export const api = {
     request(`${projectPath(projectId)}/actions/abort`, { method: "POST" }),
   selectImageCandidate: (projectId: string, candidateId: string) =>
     request(`${projectPath(projectId)}/image-candidates/${encodeURIComponent(candidateId)}/select`, {method: "POST"}),
+  referenceAssets: (projectId: string) =>
+    request<ReferenceAssetLedger>(`${projectPath(projectId)}/reference-assets`),
+  uploadReferenceAsset: (projectId: string, input: {label: string; kind: ReferenceAsset["kind"]; provenance: string; file: File}) => {
+    const body = new FormData();
+    body.append("label", input.label);
+    body.append("kind", input.kind);
+    body.append("provenance", input.provenance);
+    body.append("file", input.file);
+    return request<ReferenceAsset>(`${projectPath(projectId)}/reference-assets`, {method: "POST", body});
+  },
+  imageGenerationDraft: (projectId: string, beatId: string, modelId?: string) =>
+    request<ImageGenerationInspection>(`${projectPath(projectId)}/image-generation-drafts/${encodeURIComponent(beatId)}${modelId ? `?modelId=${encodeURIComponent(modelId)}` : ""}`),
+  saveImageGenerationDraft: (projectId: string, beatId: string, draft: ImageGenerationDraft, modelId?: string) =>
+    request<ImageGenerationInspection>(`${projectPath(projectId)}/image-generation-drafts/${encodeURIComponent(beatId)}${modelId ? `?modelId=${encodeURIComponent(modelId)}` : ""}`, {method: "PUT", body: JSON.stringify(draft)}),
+  imageGenerationConfirmation: (projectId: string, input: ImageGenerationConfirmationRequest) =>
+    request<{token: string; expiresAt?: string}>(`${projectPath(projectId)}/image-generation-confirmations`, {method: "POST", body: JSON.stringify(input)}),
+  startImageGeneration: (projectId: string, input: ImageGenerationStartRequest) =>
+    request<{accepted: true; runId: string}>(`${projectPath(projectId)}/image-generation-runs`, {method: "POST", body: JSON.stringify(input)}),
+  imageGenerationResult: (projectId: string, runId: string) =>
+    request<ImageGenerationResult>(`${projectPath(projectId)}/image-generation-runs/${encodeURIComponent(runId)}`),
+  applyImageGeneration: (projectId: string, runId: string, input: ImageGenerationApplyRequest) =>
+    request<{projectId: string; revisionOf: string; beatId: string; fallback: boolean; candidateId: string | null}>(`${projectPath(projectId)}/image-generation-runs/${encodeURIComponent(runId)}/apply`, {method: "POST", body: JSON.stringify(input)}),
   revision: (projectId: string, expectedHash: string) =>
     request<{ revision: { projectId: string } }>(
       `${projectPath(projectId)}/revisions`,

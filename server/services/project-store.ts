@@ -22,6 +22,12 @@ import {
 } from "../../src/ResearchVideo/director-v2";
 import {compileMotionProgramV2} from "../../src/ResearchVideo/recipes/compiler";
 import {recipeRecommendationsArtifactSchema, type RecipeRecommendationsArtifact} from "../../src/ResearchVideo/recipes/contracts";
+import {
+  sequenceContinuityPlanSchema,
+  validateSequenceContinuityPlan,
+  type SequenceContinuityHashes,
+  type SequenceContinuityPlan,
+} from "../../src/ResearchVideo/continuity";
 import {getRegistryVersion} from "../../src/ResearchVideo/recipes/registry";
 import {
   normalizePlanningBundle,
@@ -45,6 +51,10 @@ import {
 
 interface ProjectStoreOptions {
   root: string;
+  beforeContinuityCommit?: (name: string) => void | Promise<void>;
+  afterDirectorInvalidation?: (name: string) => void | Promise<void>;
+  beforeDirectorCommit?: (name: string) => void | Promise<void>;
+  afterPlanningInvalidation?: (name: string) => void | Promise<void>;
 }
 
 type AnyDirectorSpec = DirectorSpec | DirectorSpecV2;
@@ -383,6 +393,132 @@ export class ProjectStore {
     }
   }
 
+  public async loadContinuityPlan(projectId: string): Promise<SequenceContinuityPlan | null> {
+    const directory = await this.assertProject(projectId);
+    try {
+      const plan = sequenceContinuityPlanSchema.parse(await readJson(path.join(directory, "continuity-plan.json")));
+      const [planning, director, assets] = await Promise.all([
+        this.loadPlanningSource(projectId),
+        this.loadDirector(projectId),
+        readJson(path.join(directory, "assets.json")),
+      ]);
+      if (planning?.schemaVersion !== 2 || director?.schemaVersion !== 2) return null;
+      const expected = {
+        planningHash: hashPlanningBundle(planning),
+        directorHash: hashPlanningBundle(director),
+        assetsHash: hashPlanningBundle(assets),
+      };
+      return validateSequenceContinuityPlan(planning, director, plan, expected).issues.some((issue) => issue.severity === "blocker") ? null : plan;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  public async saveContinuityPlan(projectId: string, input: unknown, expectedHashes: SequenceContinuityHashes): Promise<SequenceContinuityPlan> {
+    return this.withLock(validateProjectId(projectId), async () => {
+      const directory = await this.assertProject(projectId);
+      const [planning, director, assets] = await Promise.all([
+        this.loadPlanningSource(projectId),
+        this.loadDirector(projectId),
+        readJson(path.join(directory, "assets.json")),
+      ]);
+      if (planning?.schemaVersion !== 2 || director?.schemaVersion !== 2) throw new ProjectStoreError("INVALID_PROJECT", "Continuity plans require PlanningBundle and DirectorSpec V2.");
+      const currentHashes = {
+        planningHash: hashPlanningBundle(planning),
+        directorHash: hashPlanningBundle(director),
+        assetsHash: hashPlanningBundle(assets),
+      };
+      if (currentHashes.planningHash !== expectedHashes.planningHash || currentHashes.directorHash !== expectedHashes.directorHash || currentHashes.assetsHash !== expectedHashes.assetsHash) throw new WorkbenchCoreError("HASH_CONFLICT", "Continuity input hashes do not match current planning, director, and assets.");
+      const plan = sequenceContinuityPlanSchema.parse(input);
+      const validation = validateSequenceContinuityPlan(planning, director, plan, currentHashes);
+      const blockers = validation.issues.filter((issue) => issue.severity === "blocker");
+      if (blockers.length > 0) throw new ProjectStoreError("INVALID_PROJECT", `Invalid continuity plan: ${blockers.map((issue) => issue.code).join(", ")}.`);
+      const continuityHash = hashPlanningBundle(plan);
+      const normalized = normalizePlanningBundle(planning);
+      const motionProgram = compileMotionProgramV2({
+        planning,
+        director,
+        planningHash: currentHashes.planningHash,
+        directorHash: currentHashes.directorHash,
+        assetsHash: currentHashes.assetsHash,
+        measuredTimelineHash: hashPlanningBundle(normalized.timeline),
+        fps: 30,
+        continuityPlan: plan,
+        continuityHash,
+      });
+      const renderProps = await readJson(path.join(directory, "render-props.json")) as Record<string, unknown>;
+      const baseProps = {...renderProps};
+      delete baseProps.directedTimeline;
+      const {state} = await this.readRecords(projectId);
+      const invalidatesPreview = ["preview_ready", "technical_qc_passed", "awaiting_preview_approval", "qc_passed", "final_ready"].includes(state.status);
+      const now = new Date().toISOString();
+      const nextState = invalidatesPreview ? {
+        ...state,
+        status: "assets_ready" as const,
+        history: [...(state.history ?? []), {status: "assets_ready", at: now, reason: "continuity-updated"}],
+        stages: {...(state.stages as Record<string, unknown> ?? {}), assets_ready: {completedAt: now, reason: "continuity-updated"}},
+      } : null;
+      const files: Record<string, string> = {
+        "continuity-plan.json": json(plan),
+        "motion-program.json": json(motionProgram),
+        "render-props.json": json({...baseProps, director, continuityPlan: plan, continuityHash, motionProgram}),
+        ...(nextState ? {"state.json": json(nextState)} : {}),
+      };
+      const transactionDirectory = path.join(directory, `.continuity-txn-${randomUUID()}`);
+      const stagedDirectory = path.join(transactionDirectory, "staged");
+      const backupDirectory = path.join(transactionDirectory, "backup");
+      await Promise.all([mkdir(stagedDirectory, {recursive: true}), mkdir(backupDirectory, {recursive: true})]);
+      await Promise.all(Object.entries(files).map(([name, contents]) => writeFile(path.join(stagedDirectory, name), contents)));
+      const replaced: Array<{name: string; hadOriginal: boolean}> = [];
+      const invalidated: string[] = [];
+      const invalidationPaths = invalidatesPreview ? [
+        "outputs/preview.mp4",
+        "outputs/final-1080p.mp4",
+        "outputs/contact-sheet.jpg",
+        "outputs/qc.md",
+        "outputs/render-ledger.json",
+        "quality-report.json",
+        "preview-review.json",
+      ] : [];
+      try {
+        for (const name of invalidationPaths) {
+          await this.options.beforeContinuityCommit?.(name);
+          const backup = path.join(backupDirectory, name);
+          await mkdir(path.dirname(backup), {recursive: true});
+          try {
+            await rename(path.join(directory, name), backup);
+            invalidated.push(name);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+        }
+        for (const name of Object.keys(files)) {
+          await this.options.beforeContinuityCommit?.(name);
+          const target = path.join(directory, name);
+          let hadOriginal = true;
+          try { await rename(target, path.join(backupDirectory, name)); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; hadOriginal = false; }
+          replaced.push({name, hadOriginal});
+          await rename(path.join(stagedDirectory, name), target);
+        }
+      } catch (error) {
+        for (const {name, hadOriginal} of replaced.reverse()) {
+          await rm(path.join(directory, name), {force: true});
+          if (hadOriginal) await rename(path.join(backupDirectory, name), path.join(directory, name));
+        }
+        for (const name of invalidated.reverse()) {
+          await rm(path.join(directory, name), {force: true});
+          await rename(path.join(backupDirectory, name), path.join(directory, name));
+        }
+        throw error;
+      } finally {
+        await rm(transactionDirectory, {recursive: true, force: true});
+      }
+      return plan;
+    });
+  }
+
   public async saveRecipeRecommendations(projectId: string, input: unknown, expectedPlanningHash: string): Promise<RecipeRecommendationsArtifact> {
     return this.withLock(validateProjectId(projectId), async () => {
       const id = validateProjectId(projectId);
@@ -450,10 +586,13 @@ export class ProjectStore {
       }
       const renderProps = await readJson(path.join(directory, "render-props.json")) as Record<string, unknown>;
       let files: Record<string, string>;
+      let preserveContinuityPlan = false;
       if (director.schemaVersion === 1) {
         const directedTimeline = compileDirectedTimeline({planning: source, director, fps: 30});
         const baseProps = {...renderProps};
         delete baseProps.motionProgram;
+        delete baseProps.continuityPlan;
+        delete baseProps.continuityHash;
         files = {
           "director.json": json(director),
           "directed-timeline.json": json(directedTimeline),
@@ -461,21 +600,53 @@ export class ProjectStore {
         };
       } else {
         const normalized = normalizePlanningBundle(source);
+        const directorHash = hashPlanningBundle(director);
+        let continuityPlan: SequenceContinuityPlan | null = null;
+        let continuityHash: string | undefined;
+        let continuityAssetsHash: string | undefined;
+        try {
+          const candidate = sequenceContinuityPlanSchema.parse(await readJson(path.join(directory, "continuity-plan.json")));
+          const assets = await readJson(path.join(directory, "assets.json"));
+          const expected = {planningHash, directorHash, assetsHash: hashPlanningBundle(assets)};
+          if (!validateSequenceContinuityPlan(source, director, candidate, expected).issues.some((issue) => issue.severity === "blocker")) {
+            continuityPlan = candidate;
+            continuityHash = hashPlanningBundle(candidate);
+            continuityAssetsHash = expected.assetsHash;
+            preserveContinuityPlan = true;
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
         const motionProgram = compileMotionProgramV2({
           planning: source,
           director,
           planningHash,
-          directorHash: hashPlanningBundle(director),
+          directorHash,
           measuredTimelineHash: hashPlanningBundle(normalized.timeline),
           fps: 30,
+          ...(continuityPlan && continuityHash ? {continuityPlan, continuityHash} : {}),
+          ...(continuityPlan && continuityAssetsHash ? {assetsHash: continuityAssetsHash} : {}),
         });
         const baseProps = {...renderProps};
         delete baseProps.directedTimeline;
+        delete baseProps.continuityPlan;
+        delete baseProps.continuityHash;
         files = {
           "director.json": json(director),
           "motion-program.json": json(motionProgram),
-          "render-props.json": json({...baseProps, director, motionProgram}),
+          "render-props.json": json({...baseProps, director, ...(continuityPlan && continuityHash ? {continuityPlan, continuityHash} : {}), motionProgram}),
         };
+      }
+      const {state} = await this.readRecords(projectId);
+      const invalidatesPreview = ["preview_ready", "technical_qc_passed", "awaiting_preview_approval", "qc_passed", "final_ready"].includes(state.status);
+      if (invalidatesPreview) {
+        const now = new Date().toISOString();
+        files["state.json"] = json({
+          ...state,
+          status: "assets_ready" as const,
+          history: [...(state.history ?? []), {status: "assets_ready", at: now, reason: "director-updated"}],
+          stages: {...(state.stages as Record<string, unknown> ?? {}), assets_ready: {completedAt: now, reason: "director-updated"}},
+        });
       }
       const transactionDirectory = path.join(directory, `.director-txn-${randomUUID()}`);
       const stagedDirectory = path.join(transactionDirectory, "staged");
@@ -488,8 +659,29 @@ export class ProjectStore {
         writeFile(path.join(stagedDirectory, name), contents),
       ));
       const replaced: Array<{name: string; hadOriginal: boolean}> = [];
+      const invalidated: string[] = [];
+      const invalidationPaths = [
+        ...(!preserveContinuityPlan ? ["continuity-plan.json"] : []),
+        director.schemaVersion === 1 ? "motion-program.json" : "directed-timeline.json",
+        ...(invalidatesPreview ? [
+          "outputs/preview.mp4", "outputs/final-1080p.mp4", "outputs/contact-sheet.jpg", "outputs/qc.md",
+          "outputs/render-ledger.json", "quality-report.json", "preview-review.json",
+        ] : []),
+      ];
       try {
+        for (const name of invalidationPaths) {
+          const backup = path.join(backupDirectory, name);
+          await mkdir(path.dirname(backup), {recursive: true});
+          try {
+            await rename(path.join(directory, name), backup);
+            invalidated.push(name);
+            await this.options.afterDirectorInvalidation?.(name);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+        }
         for (const name of Object.keys(files)) {
+          await this.options.beforeDirectorCommit?.(name);
           const target = path.join(directory, name);
           let hadOriginal = true;
           try {
@@ -506,29 +698,13 @@ export class ProjectStore {
           await rm(path.join(directory, name), {force: true});
           if (hadOriginal) await rename(path.join(backupDirectory, name), path.join(directory, name));
         }
+        for (const name of invalidated.reverse()) {
+          await rm(path.join(directory, name), {force: true});
+          await rename(path.join(backupDirectory, name), path.join(directory, name));
+        }
         throw error;
       } finally {
         await rm(transactionDirectory, {recursive: true, force: true});
-      }
-      await rm(path.join(directory, director.schemaVersion === 1 ? "motion-program.json" : "directed-timeline.json"), {force: true});
-      const {state} = await this.readRecords(projectId);
-      if (["preview_ready", "technical_qc_passed", "awaiting_preview_approval", "qc_passed", "final_ready"].includes(state.status)) {
-        const now = new Date().toISOString();
-        const nextState = {
-          ...state,
-          status: "assets_ready" as const,
-          history: [...(state.history ?? []), {status: "assets_ready", at: now, reason: "director-updated"}],
-          stages: {...(state.stages as Record<string, unknown> ?? {}), assets_ready: {completedAt: now, reason: "director-updated"}},
-        };
-        await Promise.all([
-          writeFile(path.join(directory, "state.json"), json(nextState)),
-          rm(path.join(directory, "outputs/preview.mp4"), {force: true}),
-          rm(path.join(directory, "outputs/final-1080p.mp4"), {force: true}),
-          rm(path.join(directory, "outputs/contact-sheet.jpg"), {force: true}),
-          rm(path.join(directory, "outputs/qc.md"), {force: true}),
-          rm(path.join(directory, "outputs/render-ledger.json"), {force: true}),
-          rm(path.join(directory, "preview-review.json"), {force: true}),
-        ]);
       }
       return director;
     });
@@ -614,7 +790,18 @@ export class ProjectStore {
       );
 
       const replaced: Array<{ name: string; hadOriginal: boolean }> = [];
+      const invalidated: string[] = [];
+      const invalidationPaths = ["continuity-plan.json", "motion-program.json", "director.json", "directed-timeline.json"];
       try {
+        for (const name of invalidationPaths) {
+          try {
+            await rename(path.join(directory, name), path.join(backupDirectory, name));
+            invalidated.push(name);
+            await this.options.afterPlanningInvalidation?.(name);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+        }
         for (const name of Object.keys(files)) {
           const target = path.join(directory, name);
           let hadOriginal = true;
@@ -633,6 +820,10 @@ export class ProjectStore {
           if (hadOriginal) {
             await rename(path.join(backupDirectory, name), path.join(directory, name));
           }
+        }
+        for (const name of invalidated.reverse()) {
+          await rm(path.join(directory, name), {force: true});
+          await rename(path.join(backupDirectory, name), path.join(directory, name));
         }
         throw error;
       } finally {

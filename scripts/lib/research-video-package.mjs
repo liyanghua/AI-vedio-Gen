@@ -4,6 +4,27 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 import {tsImport} from 'tsx/esm/api';
 
+const canonicalJson = (value, ancestors = new Set()) => {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError('Only finite JSON numbers can be hashed.');
+    return JSON.stringify(value);
+  }
+  if (typeof value !== 'object') throw new TypeError('Canonical hash input must contain only JSON values.');
+  if (ancestors.has(value)) throw new TypeError('Canonical hash input must not be cyclic.');
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item, ancestors)).join(',')}]`;
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) throw new TypeError('Canonical hash input must contain plain JSON objects.');
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key], ancestors)}`).join(',')}}`;
+  } finally {
+    ancestors.delete(value);
+  }
+};
+
+export const hashCanonicalJson = (value) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+
 export const createDraftArtifacts = ({projectId, title}) => ({
   brief: {
     schemaVersion: 1,
@@ -31,6 +52,9 @@ export const validateResearchPackage = ({
   renderProps,
   formal,
   renderPropsHash,
+  continuityPlan,
+  expectedBoundaryCount,
+  expectedSceneIds,
 }) => {
   const issues = [];
   if (!project || project.schemaVersion !== 1) {
@@ -56,6 +80,29 @@ export const validateResearchPackage = ({
     state?.stages?.preview_ready?.inputHash !== renderPropsHash
   ) {
     issues.push('Stale preview: preview input hash does not match current render props.');
+  }
+  if (formal && renderProps?.continuityPlan && !continuityPlan) {
+    issues.push('continuity-plan.json is required when render-props.json embeds a continuity plan.');
+  }
+  if (formal && continuityPlan) {
+    const boundaryCount = Array.isArray(expectedSceneIds) ? Math.max(0, expectedSceneIds.length - 1) : expectedBoundaryCount;
+    if (!Array.isArray(continuityPlan.boundaries) || continuityPlan.boundaries.length !== boundaryCount) {
+      issues.push(`continuity-plan.json must contain exactly ${boundaryCount} adjacent Beat boundaries.`);
+    }
+    if (Array.isArray(expectedSceneIds) && Array.isArray(continuityPlan.boundaries)) {
+      const expectedPairs = expectedSceneIds.slice(0, -1).map((sceneId, index) => `${sceneId}>${expectedSceneIds[index + 1]}`);
+      const actualPairs = continuityPlan.boundaries.map((boundary) => `${boundary?.fromBeatId}>${boundary?.toBeatId}`);
+      if (JSON.stringify(actualPairs) !== JSON.stringify(expectedPairs)) issues.push('continuity-plan.json boundaries must be ordered adjacent exact scene pairs.');
+    }
+    if (JSON.stringify(renderProps?.continuityPlan) !== JSON.stringify(continuityPlan)) {
+      issues.push('continuity-plan.json must exactly match the plan embedded in render-props.json.');
+    }
+    if (renderProps?.continuityHash !== hashCanonicalJson(continuityPlan)) {
+      issues.push('Continuity canonical Hash must match the actual continuity-plan.json content.');
+    }
+    if (!renderProps?.continuityHash || renderProps?.motionProgram?.inputs?.continuityHash !== renderProps.continuityHash) {
+      issues.push('Continuity Hash must bind render-props.json to MotionProgram V2.');
+    }
   }
   return {ok: issues.length === 0, issues};
 };
@@ -106,6 +153,7 @@ export const checkResearchVideoProject = async ({directory, formal = false}) => 
   let state;
   let claims;
   let renderProps;
+  let continuityPlan = null;
   try {
     [project, state, claims, renderProps] = await Promise.all([
       readJson(directory, 'project.json'),
@@ -117,7 +165,9 @@ export const checkResearchVideoProject = async ({directory, formal = false}) => 
     return {ok: false, issues: [`Project JSON load failed: ${error instanceof Error ? error.message : String(error)}`]};
   }
   const renderPropsHash = createHash('sha256').update(JSON.stringify(renderProps)).digest('hex');
-  issues.push(...validateResearchPackage({project, state, claims, renderProps, formal, renderPropsHash}).issues);
+  try { continuityPlan = await readJson(directory, 'continuity-plan.json'); }
+  catch (error) { if (error?.code !== 'ENOENT') issues.push(`continuity-plan.json load failed: ${error instanceof Error ? error.message : String(error)}`); }
+  issues.push(...validateResearchPackage({project, state, claims, renderProps, formal, renderPropsHash, continuityPlan, expectedSceneIds: (renderProps?.scenes ?? []).map((scene) => scene.id)}).issues);
   if (renderProps) {
     try {
       const {researchVideoSchema} = await loadResearchSchema();

@@ -2,17 +2,22 @@ import type {PlanningBundleV2} from '../../../shared/contracts';
 import type {DirectorSpecV2} from '../director-v2';
 import {validateDirectorSpecV2} from '../director-v2';
 import {getSemanticAnchors} from '../director';
+import {validateSequenceContinuityPlan, type SequenceContinuityPlan} from '../continuity';
 import {motionProgramV2Schema, type MotionProgramV2} from './contracts';
 import {getRecipe} from './registry';
+import {hashPlanningBundle} from '../../../server/core/hashing';
 
 interface CompileMotionProgramInput {
   planning: PlanningBundleV2;
   director: DirectorSpecV2;
   planningHash: string;
   directorHash: string;
+  assetsHash?: string;
   measuredTimelineHash: string;
   fps: number;
   measuredDurations?: Record<string, number>;
+  continuityPlan?: SequenceContinuityPlan;
+  continuityHash?: string;
 }
 
 const phaseFrames = (startFrame: number, endFrame: number, phases: {anticipation: number; action: number; settle: number; hold: number}) => {
@@ -30,10 +35,18 @@ const phaseFrames = (startFrame: number, endFrame: number, phases: {anticipation
 
 const frameAt = (start: number, end: number, ratio: number) => Math.min(end - 1, start + Math.round((end - start) * ratio));
 
-export const compileMotionProgramV2 = ({planning, director, planningHash, directorHash, measuredTimelineHash, fps, measuredDurations = {}}: CompileMotionProgramInput): MotionProgramV2 => {
+export const compileMotionProgramV2 = ({planning, director, planningHash, directorHash, assetsHash, measuredTimelineHash, fps, measuredDurations = {}, continuityPlan, continuityHash}: CompileMotionProgramInput): MotionProgramV2 => {
   if (director.planningHash !== planningHash) throw new TypeError('Director planning hash is stale.');
+  if (Boolean(continuityPlan) !== Boolean(continuityHash)) throw new TypeError('Continuity plan and continuity hash must be supplied together.');
+  if (continuityPlan && !assetsHash) throw new TypeError('Current assets hash is required when compiling a continuity plan.');
+  if (continuityPlan && hashPlanningBundle(continuityPlan) !== continuityHash) throw new TypeError('Continuity hash does not match the canonical plan content.');
   const validationIssues = validateDirectorSpecV2(planning, director, planningHash);
   if (validationIssues.length > 0) throw new TypeError(`Invalid DirectorSpec V2: ${validationIssues.map((issue) => `${issue.code}:${issue.beatId}`).join(', ')}`);
+  if (continuityPlan) {
+    const continuity = validateSequenceContinuityPlan(planning, director, continuityPlan, {planningHash, directorHash, assetsHash: assetsHash!});
+    const blockers = continuity.issues.filter((issue) => issue.severity === 'blocker');
+    if (blockers.length > 0) throw new TypeError(`Invalid SequenceContinuityPlan: ${blockers.map((issue) => issue.code).join(', ')}`);
+  }
   let cursor = 0;
   const beats = planning.beats.map((beat, index) => {
     const direction = director.beats[index]!;
@@ -83,14 +96,34 @@ export const compileMotionProgramV2 = ({planning, director, planningHash, direct
     const path = definition.family === 'flow'
       ? [{id: `${beat.id}-p1`, startFrame: phases.action.startFrame, endFrame: phases.action.endFrame, fromAnchor: primary, toAnchor: secondary, progressFrom: 0, progressTo: 1, lineWidth: Math.max(2, Math.min(8, Number((direction.recipe.parameters as Record<string, unknown>).lineWidth ?? 4)))}]
       : [];
-    const sound = direction.soundPattern.events.map((event, eventIndex) => {
+    const sound: MotionProgramV2['beats'][number]['tracks']['sound'] = direction.soundPattern.events.map((event, eventIndex) => {
       const range = phases[event.phase];
       return {id: `${beat.id}-s${eventIndex + 1}`, startFrame: range.startFrame, endFrame: Math.min(range.endFrame, range.startFrame + Math.max(1, Math.round(fps * 0.15))), kind: event.kind, gainDb: event.gainDb};
     });
     const transitionRangeStart = Math.max(startFrame, endFrame - Math.max(1, Math.round(fps * Math.max(0.05, direction.continuityOut.parameters.durationSeconds))));
-    const transition = [{id: `${beat.id}-t1`, startFrame: transitionRangeStart, endFrame, recipeId: direction.continuityOut.recipeId, ...(direction.continuityOut.anchorBindings.from ? {fromAnchor: direction.continuityOut.anchorBindings.from} : {}), ...(direction.continuityOut.anchorBindings.to ? {toAnchor: direction.continuityOut.anchorBindings.to} : {})}];
+    const transition: MotionProgramV2['beats'][number]['tracks']['transition'] = continuityPlan ? [] : [{id: `${beat.id}-t1`, startFrame: transitionRangeStart, endFrame, recipeId: direction.continuityOut.recipeId, ...(direction.continuityOut.anchorBindings.from ? {fromAnchor: direction.continuityOut.anchorBindings.from} : {}), ...(direction.continuityOut.anchorBindings.to ? {toAnchor: direction.continuityOut.anchorBindings.to} : {})}];
     const stateFrames = [startFrame, phases.action.startFrame, phases.settle.startFrame, phases.hold.startFrame, endFrame - 1].filter((value, position, values) => values.indexOf(value) === position);
-    return {beatId: beat.id, recipeId: direction.recipe.recipeId, startFrame, endFrame, phases, tracks: {anchor, camera, overlay, path, sound, transition}, qaFrames, stateFrames};
+    return {beatId: beat.id, recipeId: direction.recipe.recipeId, startFrame, ...(continuityPlan ? {visualStartFrame: startFrame} : {}), endFrame, phases, tracks: {anchor, camera, overlay, path, sound, transition}, qaFrames, stateFrames};
   });
-  return motionProgramV2Schema.parse({schemaVersion: 2, projectId: planning.brief.projectId, fps, durationInFrames: cursor, inputs: {planningHash, directorHash, measuredTimelineHash, registryVersion: director.registryVersion}, beats});
+  if (continuityPlan) {
+    continuityPlan.boundaries.forEach((boundary, index) => {
+      const outgoing = beats[index]!;
+      const incoming = beats[index + 1]!;
+      const overlapFrames = boundary.transition.type === 'cut' ? 0 : Math.max(1, Math.round(boundary.transition.durationSeconds * fps));
+      const rangeEnd = incoming.startFrame;
+      const rangeStart = overlapFrames > 0 ? Math.max(outgoing.startFrame, rangeEnd - overlapFrames) : Math.max(outgoing.startFrame, rangeEnd - 1);
+      if (overlapFrames > 0) incoming.visualStartFrame = rangeStart;
+      const shared = boundary.transition.type === 'shared-element-match' ? {fromAnchor: boundary.transition.fromAnchor, toAnchor: boundary.transition.toAnchor} : {};
+      const common = {startFrame: rangeStart, endFrame: rangeEnd, recipeId: boundary.transition.type, fromBeatId: boundary.fromBeatId, toBeatId: boundary.toBeatId, boundaryId: boundary.id, ...shared};
+      outgoing.tracks.transition.push({id: `${boundary.id}-out`, role: 'outgoing', ...common});
+      incoming.tracks.transition.push({id: `${boundary.id}-in`, role: 'incoming', ...common});
+
+      const soundFrames = Math.max(1, Math.round(boundary.soundBridge.durationSeconds * fps));
+      const leadFrames = Math.max(1, Math.round(soundFrames / 3));
+      const soundStart = Math.max(outgoing.startFrame, rangeEnd - leadFrames);
+      const soundEnd = Math.min(cursor, soundStart + soundFrames);
+      outgoing.tracks.sound.push({id: `${boundary.id}-sound`, startFrame: soundStart, endFrame: soundEnd, kind: boundary.soundBridge.kind, gainDb: boundary.soundBridge.gainDb, bridge: true, fromBeatId: boundary.fromBeatId, toBeatId: boundary.toBeatId});
+    });
+  }
+  return motionProgramV2Schema.parse({schemaVersion: 2, projectId: planning.brief.projectId, fps, durationInFrames: cursor, inputs: {planningHash, directorHash, measuredTimelineHash, registryVersion: director.registryVersion, ...(continuityHash ? {continuityHash} : {})}, beats});
 };

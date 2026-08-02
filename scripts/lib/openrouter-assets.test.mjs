@@ -29,6 +29,19 @@ describe('OpenRouter image requests', () => {
     });
   });
 
+  it('places audited reference images into a multimodal request', () => {
+    const request = buildImageRequest({
+      model: 'vendor/image-model',
+      prompt: 'p',
+      references: [{mediaType: 'image/png', buffer: Buffer.from('reference')}],
+    });
+
+    expect(request.messages[0].content).toEqual([
+      {type: 'text', text: 'p'},
+      {type: 'image_url', image_url: {url: `data:image/png;base64,${Buffer.from('reference').toString('base64')}`}},
+    ]);
+  });
+
   it('decodes an image from the OpenRouter message images shape', () => {
     const bytes = Buffer.from('png bytes');
     const response = {

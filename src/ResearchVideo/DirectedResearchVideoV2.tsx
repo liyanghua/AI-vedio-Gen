@@ -35,7 +35,8 @@ export const DirectedResearchVideoV2 = ({spec}: {spec: ResearchVideoSpec}) => {
       const program = spec.motionProgram?.beats[index];
       if (!program) return null;
       const SceneRenderer = sceneRegistry[scene.kind];
-      return <Sequence key={scene.id} from={program.startFrame} durationInFrames={program.endFrame - program.startFrame} name={`${scene.id} ${program.recipeId}`}>
+      const visualStartFrame = program.visualStartFrame ?? program.startFrame;
+      return <Sequence key={scene.id} from={visualStartFrame} durationInFrames={program.endFrame - visualStartFrame} name={`${scene.id} ${program.recipeId}`}>
         <AbsoluteFill data-v2-beat={scene.id} data-recipe-id={program.recipeId}>
           <TransitionFrame program={program}>
             <CameraTrackFrame program={program}>
@@ -50,3 +51,7 @@ export const DirectedResearchVideoV2 = ({spec}: {spec: ResearchVideoSpec}) => {
     <Fragment>{spec.motionProgram.beats.flatMap((beat) => beat.tracks.sound.map((track) => <Sequence key={track.id} from={track.startFrame} durationInFrames={Math.max(1, track.endFrame - track.startFrame)}><Audio src={soundDataUri(track.kind)} volume={Math.pow(10, track.gainDb / 20)}/></Sequence>))}</Fragment>
   </AbsoluteFill>;
 };
+
+export const getActiveVisualBeatIds = (spec: ResearchVideoSpec, frame: number): string[] => (spec.motionProgram?.beats ?? [])
+  .filter((beat) => frame >= (beat.visualStartFrame ?? beat.startFrame) && frame < beat.endFrame)
+  .map((beat) => beat.beatId);

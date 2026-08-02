@@ -45,7 +45,7 @@ export const directorSpecAnyVersionSchema = z.union([directorSpecSchema, directo
 export type DirectorSpecV2 = z.infer<typeof directorSpecV2Schema>;
 
 export type DirectorV2Issue = {
-  code: 'PLANNING_HASH' | 'REGISTRY_VERSION' | 'CHAPTER_MISMATCH' | 'BEAT_MISMATCH' | 'UNKNOWN_RECIPE' | 'RECIPE_INCOMPATIBLE' | 'ANCHOR_BINDING_INVALID' | 'RECIPE_PARAMETERS_INVALID' | 'RECIPE_PHASE_INVALID' | 'TRANSITION_ADJACENCY' | 'ADJACENT_RECIPE_FAMILY' | 'RECIPE_USAGE_LIMIT';
+  code: 'PLANNING_HASH' | 'REGISTRY_VERSION' | 'CHAPTER_MISMATCH' | 'BEAT_MISMATCH' | 'UNKNOWN_RECIPE' | 'RECIPE_INCOMPATIBLE' | 'ANCHOR_BINDING_INVALID' | 'RECIPE_PARAMETERS_INVALID' | 'RECIPE_PHASE_INVALID' | 'TRANSITION_ADJACENCY' | 'RECIPE_USAGE_LIMIT';
   beatId: string;
   message: string;
 };
@@ -136,9 +136,6 @@ export const validateDirectorSpecV2 = (planning: PlanningBundleV2, director: Dir
     const expectedPrevious = planning.beats[index - 1]?.id ?? null;
     const expectedNext = planning.beats[index + 1]?.id ?? null;
     if (direction.continuityIn.fromBeatId !== expectedPrevious || direction.continuityIn.toBeatId !== beat.id || direction.continuityOut.fromBeatId !== beat.id || direction.continuityOut.toBeatId !== expectedNext) add('TRANSITION_ADJACENCY', beat.id, 'Transition contracts must connect adjacent Beats.');
-    const previous = director.beats[index - 1];
-    const previousDefinition = previous ? getRecipe(previous.recipe.recipeId) : null;
-    if (previousDefinition?.family === definition.family) add('ADJACENT_RECIPE_FAMILY', beat.id, `Adjacent Beats use ${definition.family}.`);
     const count = (counts.get(definition.id) ?? 0) + 1;
     counts.set(definition.id, count);
     if (count > definition.usageLimits.maxPerVideo) add('RECIPE_USAGE_LIMIT', beat.id, `${definition.id} exceeds its usage limit.`);

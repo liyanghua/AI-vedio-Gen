@@ -20,6 +20,8 @@
     "video:approve-preview": "node scripts/research-video-approve-preview.mjs",
     "video:assets": "node scripts/research-video-assets.mjs",
     "video:images": "tsx scripts/research-video-images-cli.ts",
+    "video:continuity": "tsx scripts/research-video-continuity.ts",
+    "video:quality:refresh": "tsx scripts/research-video-quality-refresh.ts",
     "video:studio": "node scripts/research-video-studio.mjs",
     "video:preview": "node scripts/research-video-render.mjs --preview",
     "video:render": "node scripts/research-video-render.mjs --final",

@@ -12,6 +12,8 @@ export const selectRegenerationBeats = (planning, manifest) => {
 };
 
 const withoutSelected = (entries, beatIds) => (entries ?? []).filter((entry) => !beatIds.has(entry.beatId ?? entry.sceneId));
+const withoutSelectedImages = (entries, beatIds) => (entries ?? []).filter((entry) =>
+  entry.kind !== 'image' || !beatIds.has(entry.beatId ?? entry.sceneId));
 
 export const mergeImageRegenerationLedger = ({
   ledger,
@@ -27,7 +29,7 @@ export const mergeImageRegenerationLedger = ({
   return {
     ...ledger,
     projectId,
-    assets: [...withoutSelected(ledger.assets, selected), ...assets],
+    assets: [...withoutSelectedImages(ledger.assets, selected), ...assets],
     imageGeneration: {
       provider,
       model,

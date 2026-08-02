@@ -6,7 +6,7 @@ import Fastify, {
   type FastifyRequest,
 } from "fastify";
 import {createReadStream} from "node:fs";
-import {randomUUID} from "node:crypto";
+import {createHash, randomUUID} from "node:crypto";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +19,10 @@ import {
   agentModeSchema,
   confirmationRequestSchema,
   confirmationProtectedActions,
+  imageGenerationApplyRequestSchema,
+  imageGenerationConfirmationRequestSchema,
+  imageGenerationStartRequestSchema,
+  imageGenerationDraftSchema,
   previewReviewSchema,
   type WorkbenchEvent,
   type WorkbenchAction,
@@ -39,6 +43,11 @@ import { PiAgentError, PiSessionManager } from "./services/pi-agent";
 import { RunStore } from "./services/run-store";
 import { ImageCandidateService } from "./services/image-candidate-service";
 import { ReviewDraftService } from "./services/review-draft-service";
+import {ReferenceAssetService, ReferenceAssetServiceError} from "./services/reference-asset-service";
+import {ImageGenerationService, ImageGenerationServiceError} from "./services/image-generation-service";
+import {ImageModelCatalogError} from "./services/openrouter-image-model-catalog";
+import type {ImageModelCatalog} from "./services/configured-image-model-catalog";
+import {loadImageProviderRuntime} from "./services/image-provider-runtime";
 import {recommendRecipes} from "../src/ResearchVideo/recipes/selection";
 import {getRecipe, getRecipeParameterControls, getRegistryVersion, listRecipes} from "../src/ResearchVideo/recipes/registry";
 import {
@@ -95,6 +104,9 @@ export interface WorkbenchAppOptions {
   };
   revisionService?: Pick<RevisionService, "create"> & Partial<Pick<RevisionService, "createImageRegeneration">>;
   reviewDraftService?: Pick<ReviewDraftService, "load" | "save" | "validate" | "apply" | "workspace">;
+  referenceAssetService?: ReferenceAssetService;
+  imageGenerationService?: ImageGenerationService;
+  imageModelCatalog?: ImageModelCatalog;
   agentManager?: Pick<PiSessionManager, "health" | "send" | "abort" | "getSession">;
   spaDirectory?: string;
 }
@@ -224,6 +236,21 @@ export const createWorkbenchApp = (options: WorkbenchAppOptions): FastifyInstanc
   const reviewDrafts =
     options.reviewDraftService ??
     new ReviewDraftService({ root: options.root, projectStore: projects, revisionService });
+  const referenceAssets = options.referenceAssetService ?? new ReferenceAssetService({root: options.root, projectStore: projects});
+  const imageRuntime = loadImageProviderRuntime({root: options.root});
+  const imageModels = options.imageModelCatalog ?? imageRuntime.modelCatalog;
+  const imageGenerations = options.imageGenerationService ?? new ImageGenerationService({
+    root: options.root,
+    projectStore: projects,
+    referenceAssetService: referenceAssets,
+    revisionService,
+    runStore: runs,
+    modelCatalog: imageModels,
+    model: imageRuntime.model,
+    apiKey: imageRuntime.apiKey,
+    requestImage: imageRuntime.requestImage,
+    supportsReferences: imageRuntime.supportsReferences,
+  });
   const agentManager =
     options.agentManager ??
     new PiSessionManager({ root: options.root, projectStore: projects, eventStore: events, revisionService, reviewDraftService: reviewDrafts, runStore: runs });
@@ -285,6 +312,25 @@ export const createWorkbenchApp = (options: WorkbenchAppOptions): FastifyInstanc
     if (error instanceof PiAgentError) {
       return sendError(reply, error.statusCode, error.code, error.message);
     }
+    if (error instanceof ReferenceAssetServiceError) {
+      return sendError(reply, error.code === "REFERENCE_ASSET_EXISTS" ? 409 : error.code === "REFERENCE_IMAGE_TOO_LARGE" ? 413 : 400, error.code, error.message);
+    }
+    if (error instanceof ImageGenerationServiceError) {
+      const conflictCodes = new Set(["DRAFT_HASH_CONFLICT", "REFERENCE_HASH_CONFLICT", "IMAGE_GENERATION_ALREADY_APPLIED"]);
+      const notFoundCodes = new Set(["IMAGE_GENERATION_NOT_FOUND", "IMAGE_CANDIDATE_NOT_FOUND", "REFERENCE_ASSET_NOT_FOUND", "UNKNOWN_BEAT"]);
+      const providerStatuses: Partial<Record<ImageGenerationServiceError["code"], number>> = {
+        IMAGE_PROVIDER_UNAUTHORIZED: 401,
+        IMAGE_PROVIDER_FORBIDDEN: 403,
+        IMAGE_PROVIDER_RATE_LIMITED: 429,
+        IMAGE_PROVIDER_SERVER_ERROR: 502,
+        IMAGE_PROVIDER_UNAVAILABLE: 503,
+      };
+      const providerStatus = providerStatuses[error.code];
+      return sendError(reply, conflictCodes.has(error.code) ? 409 : notFoundCodes.has(error.code) ? 404 : providerStatus ?? 400, error.code, error.message);
+    }
+    if (error instanceof ImageModelCatalogError) {
+      return sendError(reply, error.code === "IMAGE_MODEL_AVAILABILITY_UNKNOWN" ? 503 : 400, error.code, error.message);
+    }
     if (error instanceof ZodError) {
       return sendError(reply, 400, "INVALID_REQUEST", "Request validation failed.");
     }
@@ -323,9 +369,117 @@ export const createWorkbenchApp = (options: WorkbenchAppOptions): FastifyInstanc
 
   app.get("/api/projects", async () => projects.list());
 
+  app.get("/api/image-models", async () => ({models: await imageModels.list()}));
+
   app.get("/api/projects/:projectId", async (request) =>
     projects.get(projectParam(request)),
   );
+
+  const imageConfirmationHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+  app.get("/api/projects/:projectId/reference-assets", async (request) =>
+    referenceAssets.list(validateProjectId(projectParam(request))),
+  );
+
+  app.post("/api/projects/:projectId/reference-assets", async (request, reply) => {
+    const projectId = validateProjectId(projectParam(request));
+    const fields: Record<string, string> = {};
+    let contents: Buffer | null = null;
+    for await (const part of request.parts()) {
+      if (part.type === "field") {
+        if (!["label", "kind", "provenance"].includes(part.fieldname) || typeof part.value !== "string" || fields[part.fieldname] !== undefined) {
+          throw new TypeError(`Invalid reference asset field: ${part.fieldname}.`);
+        }
+        fields[part.fieldname] = part.value;
+      } else {
+        if (part.fieldname !== "file" || contents) {
+          await part.toBuffer();
+          throw new TypeError("Reference upload requires exactly one file field.");
+        }
+        contents = await part.toBuffer();
+      }
+    }
+    if (!contents || !fields.label || !fields.kind || !fields.provenance) throw new TypeError("Reference upload requires label, kind, provenance, and one file.");
+    if (!(["style", "character", "location", "prop", "source", "candidate"] as const).includes(fields.kind as never)) throw new TypeError("Reference kind is invalid.");
+    return reply.code(201).send(await referenceAssets.add(projectId, {
+      label: fields.label,
+      kind: fields.kind as "style" | "character" | "location" | "prop" | "source" | "candidate",
+      provenance: fields.provenance,
+      contents,
+    }));
+  });
+
+  app.get("/api/projects/:projectId/image-generation-drafts/:beatId", async (request) => {
+    const {beatId} = request.params as {beatId: string};
+    const {modelId} = request.query as {modelId?: unknown};
+    if (modelId !== undefined && typeof modelId !== "string") throw new TypeError("modelId must be a string.");
+    return imageGenerations.inspectDraft(validateProjectId(projectParam(request)), beatId, modelId);
+  });
+
+  app.put("/api/projects/:projectId/image-generation-drafts/:beatId", async (request) => {
+    const projectId = validateProjectId(projectParam(request));
+    const {beatId} = request.params as {beatId: string};
+    const {modelId} = request.query as {modelId?: unknown};
+    if (modelId !== undefined && typeof modelId !== "string") throw new TypeError("modelId must be a string.");
+    const draft = imageGenerationDraftSchema.parse(request.body);
+    if (draft.beatId !== beatId) throw new TypeError("Draft Beat ID does not match the route.");
+    await imageGenerations.saveDraft(projectId, draft);
+    return imageGenerations.inspectDraft(projectId, beatId, modelId);
+  });
+
+  app.post("/api/projects/:projectId/image-generation-confirmations", async (request, reply) => {
+    const projectId = validateProjectId(projectParam(request));
+    const body = imageGenerationConfirmationRequestSchema.parse(request.body);
+    if (body.action === "generate-image-candidates") {
+      const inspected = await imageGenerations.inspectDraft(projectId, body.beatId);
+      if (inspected.draft.planningHash !== body.planningHash || inspected.draftHash !== body.draftHash) throw new WorkbenchCoreError("HASH_CONFLICT", "图片生成草稿已变化，请重新确认。 ");
+      const actual = inspected.references.map((reference) => ({assetId: reference.assetId, sha256: reference.sha256}));
+      const byAssetId = (left: {assetId: string}, right: {assetId: string}) => left.assetId.localeCompare(right.assetId);
+      if (JSON.stringify([...actual].sort(byAssetId)) !== JSON.stringify([...body.referenceHashes].sort(byAssetId))) throw new ImageGenerationServiceError("REFERENCE_HASH_CONFLICT", "参考素材 Hash 已变化，请重新确认。 ");
+      await imageModels.requireAvailable(body.modelId, {hasReferences: actual.length > 0});
+      const inputHash = imageConfirmationHash({projectId, ...body});
+      return reply.code(201).send(confirmationStore.issue({projectId, action: body.action, inputHash, scope: body.beatId}));
+    }
+    const result = await imageGenerations.result(projectId, body.runId);
+    if (result.draftHash !== body.draftHash) throw new ImageGenerationServiceError("DRAFT_HASH_CONFLICT", "图片运行与草稿 Hash 不匹配。 ");
+    if (body.candidateId && !result.candidates.some((candidate) => candidate.candidateId === body.candidateId)) throw new ImageGenerationServiceError("IMAGE_CANDIDATE_NOT_FOUND", `未找到图片候选：${body.candidateId}。`);
+    if (body.acceptFallback && !result.fallbackRequired) throw new ImageGenerationServiceError("FALLBACK_NOT_AVAILABLE", "当前运行已有候选，不能接受无图回退。 ");
+    const project = await projects.get(projectId);
+    if (project.summary.bundleHash !== body.planningHash) throw new WorkbenchCoreError("HASH_CONFLICT", "项目策划版本已变化，请重新确认。 ");
+    const inputHash = imageConfirmationHash({projectId, ...body});
+    return reply.code(201).send(confirmationStore.issue({projectId, action: body.action, inputHash, scope: body.runId}));
+  });
+
+  app.post("/api/projects/:projectId/image-generation-runs", async (request, reply) => {
+    const projectId = validateProjectId(projectParam(request));
+    const body = imageGenerationStartRequestSchema.parse(request.body);
+    const bindingValue = {action: "generate-image-candidates" as const, modelId: body.modelId, beatId: body.beatId, planningHash: body.planningHash, draftHash: body.draftHash, referenceHashes: body.referenceHashes};
+    confirmationStore.consume(body.confirmationToken, {projectId, action: bindingValue.action, inputHash: imageConfirmationHash({projectId, ...bindingValue}), scope: body.beatId});
+    const operation = await imageGenerations.start(projectId, body);
+    void operation.completion.catch(() => undefined);
+    return reply.code(202).send({accepted: true, runId: operation.runId});
+  });
+
+  app.get("/api/projects/:projectId/image-generation-runs/:runId", async (request) => {
+    const {runId} = request.params as {runId: string};
+    return imageGenerations.result(validateProjectId(projectParam(request)), runId);
+  });
+
+  app.post("/api/projects/:projectId/image-generation-runs/:runId/apply", async (request, reply) => {
+    const projectId = validateProjectId(projectParam(request));
+    const {runId} = request.params as {runId: string};
+    const body = imageGenerationApplyRequestSchema.parse(request.body);
+    const bindingValue = {
+      action: "apply-image-candidate" as const,
+      runId,
+      planningHash: body.planningHash,
+      draftHash: body.draftHash,
+      ...(body.candidateId ? {candidateId: body.candidateId} : {}),
+      ...(body.acceptFallback ? {acceptFallback: true, fallbackReason: body.fallbackReason} : {}),
+    };
+    confirmationStore.consume(body.confirmationToken, {projectId, action: bindingValue.action, inputHash: imageConfirmationHash({projectId, ...bindingValue}), scope: runId});
+    return reply.code(201).send(await imageGenerations.apply(projectId, runId, body));
+  });
 
   app.get("/api/projects/:projectId/director", async (request) => {
     const projectId = validateProjectId(projectParam(request));

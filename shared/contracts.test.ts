@@ -232,6 +232,7 @@ describe("shared workbench contracts", () => {
     expect(runRecordSchema.parse(run)).toEqual(run);
     expect(runRecordSchema.safeParse({ ...run, progress: { ...run.progress, percent: 101 } }).success).toBe(false);
     expect(runRecordSchema.safeParse({ ...run, unsafe: true }).success).toBe(false);
+    expect(runRecordSchema.safeParse({...run, artifacts: [{artifactId: "request", label: "请求", kind: "report", file: "image-generation/../../secret.json", available: true}]}).success).toBe(false);
   });
 
   it("validates persistent asset build state and structured progress payloads", () => {

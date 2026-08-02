@@ -205,7 +205,7 @@ describe('research video quality gates', () => {
     ]));
   });
 
-  it('validates V2 recipe states, transitions, QA frames, and adjacent families', () => {
+  it('validates V2 recipe states, transitions, and QA frames while allowing one adjacent family pair', () => {
     const beats = [
       {id:'beat-1',plannedDurationSeconds:6,visualData:{kind:'cards',cards:[{},{},{}]}},
       {id:'beat-2',plannedDurationSeconds:6,visualData:{kind:'process',steps:[{},{}]}},
@@ -226,7 +226,7 @@ describe('research video quality gates', () => {
     expect(issues).toEqual(expect.arrayContaining([
       expect.stringMatching(/four visual states/i),
       expect.stringMatching(/transition coverage/i),
-      expect.stringMatching(/adjacent recipe family/i),
     ]));
+    expect(issues).not.toEqual(expect.arrayContaining([expect.stringMatching(/adjacent recipe family/i)]));
   });
 });

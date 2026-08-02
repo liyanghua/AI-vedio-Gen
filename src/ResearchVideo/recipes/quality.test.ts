@@ -17,7 +17,7 @@ describe('recipe quality gates', () => {
     expect(report.beats.every((beat) => beat.visualStateCount >= 4 && beat.maximumStaticGapSeconds <= 1.5)).toBe(true);
   });
 
-  it('blocks missing states, transition coverage, QA frames and adjacent family repetition', () => {
+  it('blocks missing states, transition coverage and QA frames while allowing an adjacent family pair', () => {
     const source = planning();
     const director = createDirectorSpecV2(source, 'a'.repeat(64));
     director.beats[1].recipe = structuredClone(director.beats[0].recipe);
@@ -27,7 +27,8 @@ describe('recipe quality gates', () => {
     program.beats[0].tracks.transition = [];
     program.beats[0].qaFrames = [9999, 10000];
     const codes = analyzeRecipeQuality({planning: source, director, program}).blockers.map((issue) => issue.code);
-    expect(codes).toEqual(expect.arrayContaining(['INSUFFICIENT_VISUAL_STATES', 'TRANSITION_COVERAGE', 'QA_FRAME_OUT_OF_BOUNDS', 'ADJACENT_RECIPE_FAMILY']));
+    expect(codes).toEqual(expect.arrayContaining(['INSUFFICIENT_VISUAL_STATES', 'TRANSITION_COVERAGE', 'QA_FRAME_OUT_OF_BOUNDS']));
+    expect(codes).not.toContain('ADJACENT_RECIPE_FAMILY');
   });
 
   it('classifies insufficient and excessive pixel change', () => {

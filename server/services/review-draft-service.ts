@@ -254,12 +254,13 @@ export class ReviewDraftService {
     const id = validateProjectId(projectId);
     const current = await this.current(id);
     const directory = this.directory(id);
-    const [reviewDraft, qualityReport, previewReview, compiledTimeline, motionProgram, recipeRecommendations, renderProps] = await Promise.all([
+    const [reviewDraft, qualityReport, previewReview, compiledTimeline, motionProgram, continuityPlan, recipeRecommendations, renderProps] = await Promise.all([
       this.load(id),
       readJsonOrNull(path.join(directory, 'quality-report.json')),
       readJsonOrNull(path.join(directory, 'preview-review.json')),
       readJsonOrNull(path.join(directory, 'directed-timeline.json')),
       readJsonOrNull(path.join(directory, 'motion-program.json')),
+      this.options.projectStore.loadContinuityPlan(id),
       readJsonOrNull(path.join(directory, 'recipe-recommendations.json')),
       readJsonOrNull(path.join(directory, 'render-props.json')),
     ]);
@@ -276,6 +277,8 @@ export class ReviewDraftService {
       previewReview,
       compiledTimeline,
       motionProgram,
+      continuityPlan,
+      continuityHash: continuityPlan ? hashPlanningBundle(continuityPlan) : null,
       recipeRecommendations,
       visualAudit: buildVisualAudit({
         renderHash: current.planningHash,

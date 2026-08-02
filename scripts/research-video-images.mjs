@@ -1,8 +1,8 @@
 import {cp, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {normalizeGeneratedImage, requestOpenRouterImage} from './lib/openrouter-image-client.mjs';
 import {parseEnv, sha256} from './lib/openrouter-assets.mjs';
+import {requestConfiguredImage, resolveImageProviderConfig} from './lib/image-provider.mjs';
 import {generateBeatImageCandidates} from './lib/research-video-images.mjs';
 import {mergeImageRegenerationLedger, selectRegenerationBeats} from './lib/research-video-image-regeneration.mjs';
 import {advanceProjectState, resolveProjectDirectory} from './lib/research-video-project.mjs';
@@ -40,12 +40,10 @@ const run = async () => {
   let envFile = '';
   try { envFile = await readFile(path.join(root, '.env'), 'utf8'); } catch { /* Process environment may provide configuration. */ }
   const env = {...parseEnv(envFile), ...process.env};
-  const apiKey = env.OPENROUTER_API_KEY;
-  const provider = (env.IMAGE_PROVIDER || 'openrouter').toLowerCase();
-  const model = env.OPENROUTER_IMAGE_MODEL || 'google/gemini-3.1-flash-lite-image';
+  const imageConfiguration = resolveImageProviderConfig(env);
+  const provider = imageConfiguration.provider;
+  const model = imageConfiguration.model;
   const timeoutMs = Number(env.IMAGE_REQUEST_TIMEOUT_MS || 1_200_000);
-  if (!apiKey) throw new Error('OPENROUTER_API_KEY is missing from .env or the process environment.');
-  if (provider !== 'openrouter') throw new Error(`Unsupported IMAGE_PROVIDER: ${provider}.`);
 
   emit('preflight', 'completed', 1, 1, `准备为 ${beats.length} 个片段重新生成图片。`);
   const publicDirectory = path.join(directory, 'public');
@@ -69,11 +67,16 @@ const run = async () => {
       const generated = await generateBeatImageCandidates({
         beat,
         model,
-        provider: 'OpenRouter',
+        provider: provider === 'dashscope' ? 'DashScope' : 'OpenRouter',
         requestImage: async ({model: requestedModel, prompt}) => {
-          const image = await requestOpenRouterImage({apiKey, model: requestedModel, prompt, timeoutMs});
-          const normalized = await normalizeGeneratedImage(image);
-          return {...normalized, usage: image.usage, attempts: image.attempts};
+          const resolvedPrompt = beat.assetRequest.negativePrompt
+            ? `${prompt}\n\n禁止项：${beat.assetRequest.negativePrompt}`
+            : prompt;
+          return requestConfiguredImage({
+            configuration: {...imageConfiguration, model: requestedModel},
+            prompt: resolvedPrompt,
+            timeoutMs,
+          });
         },
       });
       requests.push({beatId: beat.id, required: beat.assetRequest.required, fallback: generated.fallback, errors: generated.errors});

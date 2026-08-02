@@ -69,6 +69,7 @@ export const requestOpenRouterImage = async ({
   apiKey,
   model,
   prompt,
+  references = [],
   timeoutMs = 1_200_000,
   fetchImpl = fetch,
   lookup = dnsLookup,
@@ -85,7 +86,7 @@ export const requestOpenRouterImage = async ({
           'HTTP-Referer': 'https://local.motionkit.invalid',
           'X-Title': 'MotionKit Research Video Generator',
         },
-        body: JSON.stringify(buildImageRequest({model, prompt})),
+        body: JSON.stringify(buildImageRequest({model, prompt, references})),
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
